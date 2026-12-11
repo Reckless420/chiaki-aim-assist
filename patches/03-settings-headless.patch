@@ -1,0 +1,1150 @@
+# 03-settings-headless.patch — Settings, auto-switch, service, detector
+# Applies to: the same clean fork, after patches 01+02.
+# Apply from the fork root:  patch -p1 < patches/03-settings-headless.patch
+# What it does:
+#   - Preferences.kt: Headless AI toggle + preset (Fastest/Balanced/
+#     Custom) + AI resolution (360/540/720) + AI bitrate + strength,
+#     with the AUTO-SWITCH: ON saves normal settings once (resolution /
+#     bitrate / codec / fps / frame-gen slot) and applies the preset;
+#     OFF restores them. Manual override via the AI rows. Includes the
+#     merge hook disableHeadlessForFrameGen() (see README § Merge).
+#   - MainActivity: uses the headless AI video profile when the toggle
+#     is on, normal profile otherwise.
+#   - Chiaki.kt / StreamSession / StreamViewModel: JNI wiring + session
+#     params; no surface is attached in headless mode.
+#   - StreamActivity: black + dim screen, no SurfaceView, foreground
+#     service + engine in onResume, session NOT paused in onPause.
+#   - AndroidManifest: WAKE_LOCK / FOREGROUND_SERVICE permissions +
+#     HeadlessAimService (connectedDevice).
+#   - New Kotlin: aimassist/AimDetector.kt (TFLite YOLOv8n, 16:9
+#     letterbox — never stretch — + Stub/Test detectors),
+#     AimAssistEngine.kt (15 Hz poll, closest-to-centre picker),
+#     HeadlessAimService.kt (partial wake lock + notification).
+# Status: written code, NOT compiled (no kotlinc on this machine),
+# NOT run. First real compile is the GitHub Actions run.
+
+--- a/android/app/src/main/java/com/metallic/chiaki/common/Preferences.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/common/Preferences.kt
+@@ -94,6 +94,179 @@
+ 		get() = sharedPreferences.getBoolean(logVerboseKey, false)
+ 		set(value) { sharedPreferences.edit().putBoolean(logVerboseKey, value).apply() }
+ 
++	// ---- Headless AI Aim Assist (chiaki-aim-assist, story mode only) ----
++	// Auto-switch (Ashton asked: "will it auto-change those settings?").
++	// Turning the toggle ON saves the current normal settings once
++	// (resolution / bitrate / codec / fps / frame-gen slot), then applies
++	// the AI preset. Turning it OFF restores exactly what was saved.
++	// Manual override: the preset picker and the AI resolution / bitrate
++	// below change the active stream while headless is on, and set the
++	// preset to Custom. The normal Resolution / Bitrate rows are the
++	// settings that get saved and restored — SettingsFragment disables
++	// them while headless is on so the two cannot fight.
++	// Presets (see README § Presets):
++	//   fastest  = 360p, 3000 kbps, H264, 30 fps — recommended default,
++	//              best snapping speed. 640x360 is 16:9, same as the TV.
++	//   balanced = 540p, 5000 kbps, H264, 30 fps — fallback if 360p
++	//              misses far / small enemies (360p is fastest but the
++	//              detector sees less detail at long range).
++	//   custom   = the AI resolution / bitrate below, codec + fps as set.
++	// Frame generation: this separate build has no frame-gen, so the
++	// saved slot is always false here. In the merged build the ON branch
++	// also writes frameGenerationEnabled=false and the OFF branch
++	// restores it from prevFrameGenerationKey (README § Merge rule 5).
++	// Turning frame-gen ON in the merged build must first call
++	// disableHeadlessForFrameGen() — the two fight over resolution and
++	// the AI must have clean real frames, never generated ones.
++	val headlessAimAssistEnabledKey get() = resources.getString(R.string.preferences_headless_aim_assist_enabled_key)
++	var headlessAimAssistEnabled
++		get() = sharedPreferences.getBoolean(headlessAimAssistEnabledKey, false)
++		set(value) { setHeadlessAimAssistEnabled(value) }
++
++	val headlessAimPresetKey get() = resources.getString(R.string.preferences_headless_aim_preset_key)
++	var headlessAimPreset
++		get() = sharedPreferences.getString(headlessAimPresetKey, "fastest") ?: "fastest"
++		set(value)
++		{
++			val v = if(value in setOf("fastest", "balanced", "custom")) value else "fastest"
++			sharedPreferences.edit().putString(headlessAimPresetKey, v).apply()
++			// A preset also picks the AI resolution + bitrate.
++			when(v)
++			{
++				"fastest" -> { headlessAimResolution = Resolution.RES_360P; headlessAimBitrateKbps = 0 }
++				"balanced" -> { headlessAimResolution = Resolution.RES_540P; headlessAimBitrateKbps = 0 }
++				else -> {}
++			}
++			if(headlessAimAssistEnabled) applyHeadlessStreamSettings()
++		}
++
++	val headlessAimResolutionKey get() = resources.getString(R.string.preferences_headless_aim_resolution_key)
++	var headlessAimResolution
++		get() = sharedPreferences.getString(headlessAimResolutionKey, "540p")?.let { value ->
++			Resolution.values().firstOrNull { it.value == value && it != Resolution.RES_1080P }
++		} ?: Resolution.RES_540P
++		set(value)
++		{
++			// Manual override: picking a resolution by hand makes the preset Custom.
++			sharedPreferences.edit().putString(headlessAimResolutionKey, value.value).apply()
++			if(headlessAimPreset != "custom")
++				sharedPreferences.edit().putString(headlessAimPresetKey, "custom").apply()
++			if(headlessAimAssistEnabled) applyHeadlessStreamSettings()
++		}
++
++	val headlessAimBitrateKey get() = resources.getString(R.string.preferences_headless_aim_bitrate_key)
++	// 0 = auto: 360p -> 3000 kbps, 540p -> 5000 kbps, 720p -> 8000 kbps.
++	// A manual value (kbps) overrides the auto default for that resolution.
++	var headlessAimBitrateKbps
++		get() = sharedPreferences.getInt(headlessAimBitrateKey, 0)
++		set(value)
++		{
++			sharedPreferences.edit().putInt(headlessAimBitrateKey, max(0, value)).apply()
++			if(headlessAimAssistEnabled) applyHeadlessStreamSettings()
++		}
++	val headlessAimBitrateEffectiveKbps get() = headlessAimBitrateKbps.let {
++		if(it > 0) it else when(headlessAimResolution)
++		{
++			Resolution.RES_360P -> 3000
++			Resolution.RES_540P -> 5000
++			else -> 8000
++		}
++	}
++
++	val headlessAimStrengthKey get() = resources.getString(R.string.preferences_headless_aim_strength_key)
++	var headlessAimStrength
++		get() = sharedPreferences.getInt(headlessAimStrengthKey, 50).coerceIn(0, 100)
++		set(value) { sharedPreferences.edit().putInt(headlessAimStrengthKey, value.coerceIn(0, 100)).apply() }
++
++	// Saved normal settings (written once when headless is turned on).
++	private val prevSavedKey get() = "headless_aim_prev_saved"
++	private val prevResolutionKey get() = "headless_aim_prev_resolution"
++	private val prevBitrateKey get() = "headless_aim_prev_bitrate"
++	private val prevCodecKey get() = "headless_aim_prev_codec"
++	private val prevFpsKey get() = "headless_aim_prev_fps"
++	private val prevFrameGenerationKey get() = "headless_aim_prev_frame_generation"
++
++	// The stream profile used while headless is on. Aspect ratio is
++	// always 16:9 (640x360 / 960x540 / 1280x720) — the same as the PS5
++	// and the TV, so the AI reads the frame with no stretch and no crop.
++	val headlessAimVideoProfile get() = ConnectVideoProfile.preset(
++		headlessAimResolution.preset,
++		if(headlessAimPreset == "custom") fps.preset else FPS.FPS_30.preset,
++		if(headlessAimPreset == "custom") codec.codec else Codec.CODEC_H264.codec
++	).copy(bitrate = headlessAimBitrateEffectiveKbps)
++
++	fun setHeadlessAimAssistEnabled(enabled: Boolean)
++	{
++		if(enabled == headlessAimAssistEnabled)
++			return
++		val ed = sharedPreferences.edit()
++		if(enabled)
++		{
++			if(!sharedPreferences.getBoolean(prevSavedKey, false))
++			{
++				ed.putString(prevResolutionKey, resolution.value)
++				ed.putInt(prevBitrateKey, bitrate ?: 0)
++				ed.putString(prevCodecKey, codec.value)
++				ed.putString(prevFpsKey, fps.value)
++				// Separate build: no frame-gen pref exists yet, so the
++				// saved value is false. Merged build: put the real
++				// frameGenerationEnabled here instead.
++				ed.putBoolean(prevFrameGenerationKey, false)
++				ed.putBoolean(prevSavedKey, true)
++			}
++			ed.putBoolean(headlessAimAssistEnabledKey, true)
++			applyHeadlessStreamSettings(ed)
++		}
++		else
++		{
++			ed.putBoolean(headlessAimAssistEnabledKey, false)
++			if(sharedPreferences.getBoolean(prevSavedKey, false))
++			{
++				ed.putString(resolutionKey, sharedPreferences.getString(prevResolutionKey, "1080p") ?: "1080p")
++				ed.putInt(bitrateKey, sharedPreferences.getInt(prevBitrateKey, 0))
++				ed.putString(codecKey, sharedPreferences.getString(prevCodecKey, "h265") ?: "h265")
++				ed.putString(fpsKey, sharedPreferences.getString(prevFpsKey, "60") ?: "60")
++				// Merged build: also restore frameGenerationEnabled
++				// from prevFrameGenerationKey here.
++				ed.putBoolean(prevSavedKey, false)
++			}
++		}
++		ed.apply()
++	}
++
++	// Write the preset's resolution / bitrate / codec / fps into the
++	// ACTIVE stream settings (the ones MainActivity builds the
++	// ConnectInfo from). ed is the same editor the caller is already
++	// using, so the whole switch commits atomically.
++	private fun applyHeadlessStreamSettings(ed: SharedPreferences.Editor)
++	{
++		ed.putString(resolutionKey, headlessAimResolution.value)
++		ed.putInt(bitrateKey, headlessAimBitrateEffectiveKbps)
++		if(headlessAimPreset != "custom")
++		{
++			ed.putString(codecKey, Codec.CODEC_H264.value)
++			ed.putString(fpsKey, FPS.FPS_30.value)
++		}
++	}
++	private fun applyHeadlessStreamSettings()
++	{
++		val ed = sharedPreferences.edit()
++		applyHeadlessStreamSettings(ed)
++		ed.apply()
++	}
++
++	// MERGE HOOK: in the merged build, the frame-gen setter must call
++	// this BEFORE enabling frame-gen. It turns headless AI off, which
++	// restores resolution / bitrate / codec / fps, so frame-gen then
++	// starts from the user's normal settings instead of the AI's low
++	// ones. Frame-gen and headless AI conflict for best snapping:
++	// frame-gen needs high res + generated frames, the AI needs low
++	// res + real frames only.
++	fun disableHeadlessForFrameGen()
++	{
++		setHeadlessAimAssistEnabled(false)
++	}
++
+ 	val swapCrossMoonKey get() = resources.getString(R.string.preferences_swap_cross_moon_key)
+ 	var swapCrossMoon
+ 		get() = sharedPreferences.getBoolean(swapCrossMoonKey, false)
+
+--- a/android/app/src/main/java/com/metallic/chiaki/main/MainActivity.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/main/MainActivity.kt
+@@ -180,7 +180,14 @@
+ 		if(registeredHost != null)
+ 		{
+ 			fun connect() {
+-				val connectInfo = ConnectInfo(host.isPS5, host.host, registeredHost.rpRegistKey, registeredHost.rpKey, Preferences(this).videoProfile)
++				val prefs = Preferences(this)
++				// Headless AI: the stream is the low-res AI profile
++				// (Fastest 360p/3000 kbps/H264/30fps by default). The TV
++				// still shows the PS5's full-quality picture — only the
++				// phone's copy of the stream is low res, and the AI only
++				// needs shapes/outlines to find people.
++				val profile = if(prefs.headlessAimAssistEnabled) prefs.headlessAimVideoProfile else prefs.videoProfile
++				val connectInfo = ConnectInfo(host.isPS5, host.host, registeredHost.rpRegistKey, registeredHost.rpKey, profile)
+ 				Intent(this, StreamActivity::class.java).let {
+ 					it.putExtra(StreamActivity.EXTRA_CONNECT_INFO, connectInfo)
+ 					startActivity(it)
+
+--- a/android/app/src/main/java/com/metallic/chiaki/lib/Chiaki.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/lib/Chiaki.kt
+@@ -91,6 +91,9 @@
+ 		@JvmStatic external fun sessionStop(ptr: Long): Int
+ 		@JvmStatic external fun sessionJoin(ptr: Long): Int
+ 		@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?)
++		@JvmStatic external fun sessionSetHeadlessAimAssist(ptr: Long, enabled: Boolean, strength: Float)
++		@JvmStatic external fun sessionSetAimTarget(ptr: Long, x: Float, y: Float, confidence: Float, seq: Long)
++		@JvmStatic external fun sessionGetAimFrame(ptr: Long, rgbOut: ByteArray): Long
+ 		@JvmStatic external fun sessionSetControllerState(ptr: Long, controllerState: ControllerState)
+ 		@JvmStatic external fun sessionSetLoginPin(ptr: Long, pin: String)
+ 		@JvmStatic external fun discoveryServiceCreate(result: CreateResult, options: DiscoveryServiceOptions, javaService: DiscoveryService)
+@@ -382,6 +385,24 @@
+ 		ChiakiNative.sessionSetSurface(nativePtr, surface)
+ 	}
+ 
++	// Headless AI. Must be called before start() — the decoder only
++	// reads the flag when the codec is created. Strength 0..1.
++	fun setHeadlessAimAssist(enabled: Boolean, strength: Float)
++	{
++		ChiakiNative.sessionSetHeadlessAimAssist(nativePtr, enabled, strength)
++	}
++
++	// Hand the detector's picked target (chest point, normalised 0..1)
++	// to the native aim core. Called by AimAssistEngine.
++	fun setAimTarget(x: Float, y: Float, confidence: Float, seq: Long)
++	{
++		ChiakiNative.sessionSetAimTarget(nativePtr, x, y, confidence, seq)
++	}
++
++	// Copy the latest downscaled frame (640x360 RGB888) into rgb.
++	// Returns the frame sequence, or -1 when no frame has arrived.
++	fun getAimFrame(rgb: ByteArray): Long = ChiakiNative.sessionGetAimFrame(nativePtr, rgb)
++
+ 	fun setControllerState(controllerState: ControllerState)
+ 	{
+ 		ChiakiNative.sessionSetControllerState(nativePtr, controllerState)
+
+--- a/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
+@@ -18,7 +18,7 @@
+ data class StreamStateQuit(val reason: QuitReason, val reasonString: String?): StreamState()
+ data class StreamStateLoginPinRequest(val pinIncorrect: Boolean): StreamState()
+ 
+-class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, val logVerbose: Boolean, val input: StreamInput)
++class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, val logVerbose: Boolean, val headlessAimAssistEnabled: Boolean, val aimAssistStrength: Float, val input: StreamInput)
+ {
+ 	var session: Session? = null
+ 		private set
+@@ -61,10 +61,21 @@
+ 			val session = Session(connectInfo, logManager.createNewFile().file.absolutePath, logVerbose)
+ 			_state.value = StreamStateConnecting
+ 			session.eventCallback = this::eventCallback
++			// Headless AI must be set before start(): the decoder only
++			// reads the flag when the codec is created. Frame-gen is
++			// OFF in this separate build; in a merged build the
++			// auto-switch has already turned it off (Preferences).
++			session.setHeadlessAimAssist(headlessAimAssistEnabled, aimAssistStrength)
+ 			session.start()
+-			val surface = surface
+-			if(surface != null)
+-				session.setSurface(surface)
++			// Headless: no surface is ever attached — the decoder
++			// renders into its AImageReader instead. Normal mode is
++			// unchanged: attach the SurfaceView as stock did.
++			if(!headlessAimAssistEnabled)
++			{
++				val surface = surface
++				if(surface != null)
++					session.setSurface(surface)
++			}
+ 			this.session = session
+ 		}
+ 		catch(e: CreateError)
+@@ -140,6 +151,13 @@
+ 			textureView.setSurfaceTexture(surfaceTexture)
+ 	}
+ 
++	// Headless AI frame handoff, used by AimAssistEngine.
++	fun getAimFrame(rgb: ByteArray): Long = session?.getAimFrame(rgb) ?: -1
++	fun setAimTarget(x: Float, y: Float, confidence: Float, seq: Long)
++	{
++		session?.setAimTarget(x, y, confidence, seq)
++	}
++
+ 	fun setLoginPin(pin: String)
+ 	{
+ 		session?.setLoginPin(pin)
+
+--- a/android/app/src/main/java/com/metallic/chiaki/stream/StreamViewModel.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/stream/StreamViewModel.kt
+@@ -18,7 +18,7 @@
+ 
+ 	private var _session: StreamSession? = null
+ 	val input = StreamInput(application, preferences)
+-	val session = StreamSession(connectInfo, logManager, preferences.logVerbose, input)
++	val session = StreamSession(connectInfo, logManager, preferences.logVerbose, preferences.headlessAimAssistEnabled, preferences.headlessAimStrength / 100f, input)
+ 
+ 	private var _onScreenControlsEnabled = MutableLiveData<Boolean>(preferences.onScreenControlsEnabled)
+ 	val onScreenControlsEnabled: LiveData<Boolean> get() = _onScreenControlsEnabled
+
+--- a/android/app/src/main/java/com/metallic/chiaki/settings/SettingsFragment.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/settings/SettingsFragment.kt
+@@ -4,6 +4,7 @@
+ 
+ import android.app.Activity
+ import android.content.Intent
++import android.os.Build
+ import android.content.res.Resources
+ import android.os.Bundle
+ import android.text.InputType
+@@ -23,6 +24,7 @@
+ 	override fun getBoolean(key: String?, defValue: Boolean) = when(key)
+ 	{
+ 		preferences.logVerboseKey -> preferences.logVerbose
++		preferences.headlessAimAssistEnabledKey -> preferences.headlessAimAssistEnabled
+ 		preferences.swapCrossMoonKey -> preferences.swapCrossMoon
+ 		preferences.rumbleEnabledKey -> preferences.rumbleEnabled
+ 		preferences.motionEnabledKey -> preferences.motionEnabled
+@@ -35,6 +37,7 @@
+ 		when(key)
+ 		{
+ 			preferences.logVerboseKey -> preferences.logVerbose = value
++			preferences.headlessAimAssistEnabledKey -> preferences.headlessAimAssistEnabled = value
+ 			preferences.swapCrossMoonKey -> preferences.swapCrossMoon = value
+ 			preferences.rumbleEnabledKey -> preferences.rumbleEnabled = value
+ 			preferences.motionEnabledKey -> preferences.motionEnabled = value
+@@ -42,9 +45,28 @@
+ 		}
+ 	}
+ 
+-	override fun getString(key: String, defValue: String?) = when(key)
++		override fun getInt(key: String?, defValue: Int) = when(key)
++	{
++		preferences.headlessAimStrengthKey -> preferences.headlessAimStrength
++		preferences.headlessAimBitrateKey -> preferences.headlessAimBitrateKbps
++		else -> defValue
++	}
++
++		override fun putInt(key: String?, value: Int)
++	{
++		when(key)
++		{
++			preferences.headlessAimStrengthKey -> preferences.headlessAimStrength = value
++			preferences.headlessAimBitrateKey -> preferences.headlessAimBitrateKbps = value
++		}
++	}
++
++		override fun getString(key: String, defValue: String?) = when(key)
+ 	{
+ 		preferences.resolutionKey -> preferences.resolution.value
++		preferences.headlessAimPresetKey -> preferences.headlessAimPreset
++		preferences.headlessAimResolutionKey -> preferences.headlessAimResolution.value
++		preferences.headlessAimBitrateKey -> preferences.headlessAimBitrateKbps.let { if(it == 0) "" else it.toString() }
+ 		preferences.fpsKey -> preferences.fps.value
+ 		preferences.bitrateKey -> preferences.bitrate?.toString() ?: ""
+ 		preferences.codecKey -> preferences.codec.value
+@@ -60,6 +82,13 @@
+ 				val resolution = Preferences.Resolution.values().firstOrNull { it.value == value } ?: return
+ 				preferences.resolution = resolution
+ 			}
++			preferences.headlessAimPresetKey -> preferences.headlessAimPreset = value ?: "fastest"
++			preferences.headlessAimResolutionKey ->
++			{
++				val resolution = Preferences.Resolution.values().firstOrNull { it.value == value } ?: return
++				preferences.headlessAimResolution = resolution
++			}
++			preferences.headlessAimBitrateKey -> preferences.headlessAimBitrateKbps = value?.toIntOrNull() ?: 0
+ 			preferences.fpsKey ->
+ 			{
+ 				val fps = Preferences.FPS.values().firstOrNull { it.value == value } ?: return
+@@ -93,6 +122,22 @@
+ 		preferenceManager.preferenceDataStore = DataStore(preferences)
+ 		setPreferencesFromResource(R.xml.preferences, rootKey)
+ 
++		// Headless AI needs AImageReader (API 26+). Hide its whole
++		// category on older Android; the native side refuses it too.
++		if(Build.VERSION.SDK_INT < Build.VERSION_CODES.O)
++		{
++			preferenceScreen.findPreference<PreferenceCategory>(getString(R.string.preferences_headless_aim_category_key))?.isVisible = false
++		}
++		// While headless AI is on, the normal Resolution / Bitrate rows
++		// are the SAVED settings (they come back when the toggle goes
++		// off). Disable them so they cannot fight the auto-switch; the
++		// AI resolution / bitrate rows are the manual override.
++		if(preferences.headlessAimAssistEnabled)
++		{
++			preferenceScreen.findPreference<ListPreference>(getString(R.string.preferences_resolution_key))?.isEnabled = false
++			preferenceScreen.findPreference<EditTextPreference>(getString(R.string.preferences_bitrate_key))?.isEnabled = false
++		}
++
+ 		preferenceScreen.findPreference<ListPreference>(getString(R.string.preferences_resolution_key))?.let {
+ 			it.entryValues = Preferences.resolutionAll.map { res -> res.value }.toTypedArray()
+ 			it.entries = Preferences.resolutionAll.map { res -> getString(res.title) }.toTypedArray()
+
+--- a/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
+@@ -25,6 +25,10 @@
+ import com.metallic.chiaki.common.Preferences
+ import com.metallic.chiaki.common.ext.viewModelFactory
+ import com.metallic.chiaki.databinding.ActivityStreamBinding
++import android.graphics.Color
++import android.view.WindowManager
++import com.metallic.chiaki.aimassist.AimAssistEngine
++import com.metallic.chiaki.aimassist.HeadlessAimService
+ import com.metallic.chiaki.lib.ConnectInfo
+ import com.metallic.chiaki.lib.ConnectVideoProfile
+ import com.metallic.chiaki.session.*
+@@ -53,6 +57,13 @@
+ 	private lateinit var binding: ActivityStreamBinding
+ 	private lateinit var insetsController: WindowInsetsControllerCompat
+ 
++	// Headless AI mode: the engine polls frames and runs the detector.
++	// Null in normal mode. Started in onResume, stopped in onPause /
++	// onDestroy. The session itself is NOT paused in headless mode
++	// (see onPause) — that is what lets the phone sit dark on the TV
++	// setup while the AI keeps working.
++	private var aimEngine: AimAssistEngine? = null
++
+ 	private val uiVisibilityHandler = Handler(Looper.getMainLooper())
+ 
+ 	override fun onCreate(savedInstanceState: Bundle?)
+@@ -115,8 +126,22 @@
+ 			showOverlay()
+ 		}
+ 
+-		//viewModel.session.attachToTextureView(textureView)
+-		viewModel.session.attachToSurfaceView(binding.surfaceView)
++		// Headless AI: no video is rendered, so no surface is attached
++		// at all. The phone screen goes black + dim (AMOLED pixels off)
++		// and the game is watched on the TV. Normal mode is unchanged.
++		if(Preferences(this).headlessAimAssistEnabled)
++		{
++			binding.surfaceView.visibility = View.GONE
++			binding.overlay.visibility = View.GONE
++			binding.root.setBackgroundColor(Color.BLACK)
++			window.attributes = window.attributes.apply { screenBrightness = 0.01f }
++			window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++		}
++		else
++		{
++			//viewModel.session.attachToTextureView(textureView)
++			viewModel.session.attachToSurfaceView(binding.surfaceView)
++		}
+ 		viewModel.session.state.observe(this, Observer { this.stateChanged(it) })
+ 		adjustStreamViewAspect()
+ 
+@@ -158,18 +183,44 @@
+ 		super.onResume()
+ 		hideSystemUI()
+ 		viewModel.session.resume()
++		if(Preferences(this).headlessAimAssistEnabled)
++		{
++			HeadlessAimService.start(this)
++			if(aimEngine == null)
++				aimEngine = AimAssistEngine(applicationContext, viewModel.session)
++			aimEngine?.start()
++		}
+ 	}
+ 
+ 	override fun onPause()
+ 	{
+ 		super.onPause()
+-		viewModel.session.pause()
++		// Headless AI: do NOT pause the session. The screen is dark on
++		// purpose and the DS4 + AI must keep running. The session is
++		// shut down in onDestroy instead. (True screen-OFF is a known
++		// v1 limit — see README: the screen stays on but black/dim, so
++		// the activity stays resumed and keeps receiving DS4 input.)
++		if(Preferences(this).headlessAimAssistEnabled)
++		{
++			aimEngine?.stop()
++		}
++		else
++		{
++			viewModel.session.pause()
++		}
+ 	}
+ 
+ 	override fun onDestroy()
+ 	{
+ 		super.onDestroy()
+ 		controlsJob?.cancel()
++		aimEngine?.stop()
++		aimEngine = null
++		if(Preferences(this).headlessAimAssistEnabled)
++		{
++			HeadlessAimService.stop(this)
++			viewModel.session.pause()
++		}
+ 	}
+ 
+ 	private fun reconnect()
+
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -13,6 +13,10 @@
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+     <uses-permission android:name="android.permission.VIBRATE" />
+     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
++    <uses-permission android:name="android.permission.WAKE_LOCK" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
++    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+ 
+     <application
+         android:allowBackup="true"
+@@ -54,6 +58,14 @@
+         <activity
+             android:name=".settings.SettingsActivity" />
+ 
++        <!-- Headless AI: keeps the CPU awake while the screen is dark.
++             Type connectedDevice: the session's whole job is relaying a
++             Bluetooth controller (DS4) to the PS5. -->
++        <service
++            android:name=".aimassist.HeadlessAimService"
++            android:foregroundServiceType="connectedDevice"
++            android:exported="false" />
++
+         <activity
+             android:name=".regist.RegistActivity"
+             android:theme="@style/MageTheme"
+
+--- a/android/app/src/main/res/xml/preferences.xml
++++ b/android/app/src/main/res/xml/preferences.xml
+@@ -52,6 +52,45 @@
+     </PreferenceCategory>
+ 
+     <PreferenceCategory
++        app:key="@string/preferences_headless_aim_category_key"
++        app:title="@string/preferences_headless_aim_category_title">
++        <SwitchPreference
++            app:key="@string/preferences_headless_aim_assist_enabled_key"
++            app:title="@string/preferences_headless_aim_assist_enabled_title"
++            app:summary="@string/preferences_headless_aim_assist_enabled_summary"
++            app:icon="@drawable/ic_gamepad" />
++
++        <ListPreference
++            app:key="@string/preferences_headless_aim_preset_key"
++            app:title="@string/preferences_headless_aim_preset_title"
++            app:summary="@string/preferences_headless_aim_preset_summary"
++            app:entries="@array/preferences_headless_aim_preset_entries"
++            app:entryValues="@array/preferences_headless_aim_preset_values"
++            app:icon="@drawable/ic_motion" />
++
++        <ListPreference
++            app:key="@string/preferences_headless_aim_resolution_key"
++            app:title="@string/preferences_headless_aim_resolution_title"
++            app:summary="@string/preferences_headless_aim_resolution_summary"
++            app:entries="@array/preferences_headless_aim_resolution_entries"
++            app:entryValues="@array/preferences_headless_aim_resolution_values"
++            app:icon="@drawable/ic_resolution" />
++
++        <EditTextPreference
++            app:key="@string/preferences_headless_aim_bitrate_key"
++            app:title="@string/preferences_headless_aim_bitrate_title"
++            app:summary="@string/preferences_headless_aim_bitrate_summary"
++            app:icon="@drawable/ic_bitrate" />
++
++        <SeekBarPreference
++            app:key="@string/preferences_headless_aim_strength_key"
++            app:title="@string/preferences_headless_aim_strength_title"
++            app:summary="@string/preferences_headless_aim_strength_summary"
++            app:showSeekBarValue="true"
++            app:icon="@drawable/ic_rumble" />
++    </PreferenceCategory>
++
++    <PreferenceCategory
+         app:key="category_stream"
+         app:title="@string/preferences_category_title_stream">
+         <ListPreference
+
+--- a/android/app/src/main/res/values/strings.xml
++++ b/android/app/src/main/res/values/strings.xml
+@@ -75,6 +75,17 @@
+     <string name="preferences_fps_title">FPS</string>
+     <string name="preferences_bitrate_title">Bitrate</string>
+     <string name="preferences_codec_title">Codec</string>
++    <string name="preferences_headless_aim_category_title">Headless AI Aim Assist — story mode only</string>
++    <string name="preferences_headless_aim_assist_enabled_title">Headless AI Aim Assist (no video on phone)</string>
++    <string name="preferences_headless_aim_assist_enabled_summary">Story mode only — never use online. Phone shows no video: it only runs the AI and passes your PS4 controller to the PS5. Play on the TV. Turning this ON auto-switches the stream to the AI preset (low res, low bitrate, H264, 30fps, frame gen off) and saves your normal settings; turning it OFF restores them.</string>
++    <string name="preferences_headless_aim_preset_title">AI speed preset</string>
++    <string name="preferences_headless_aim_preset_summary">Fastest (360p / 3000 kbps) is the recommended default for snapping. Balanced (540p / 5000 kbps) sees far enemies better. Custom uses the AI resolution / bitrate below.</string>
++    <string name="preferences_headless_aim_resolution_title">AI resolution (manual override)</string>
++    <string name="preferences_headless_aim_resolution_summary">360p is fastest, best up close. 540p is balanced. 720p is slowest but sees far enemies best. Always 16:9, same as the TV — no stretch, no crop.</string>
++    <string name="preferences_headless_aim_bitrate_title">AI bitrate (kbps, blank = auto)</string>
++    <string name="preferences_headless_aim_bitrate_summary">Auto: 360p 3000, 540p 5000, 720p 8000 kbps. The AI only needs shapes and outlines, not detail — lower bitrate means less data to send and decode, so less lag.</string>
++    <string name="preferences_headless_aim_strength_title">Aim assist strength</string>
++    <string name="preferences_headless_aim_strength_summary">How hard the AI pulls your aim toward the enemy\'s chest. 50 is the default. Gentle pull only — never a hard snap.</string>
+     <string name="preferences_log_verbose_title">Verbose Logging</string>
+     <string name="preferences_log_verbose_summary">Warning: This logs a LOT! Don\'t enable for regular use.</string>
+     <string name="preferences_resolution_title_360p">360p</string>
+@@ -114,6 +125,34 @@
+     <string name="preferences_motion_enabled_key">motion_enabled</string>
+     <string name="preferences_button_haptic_enabled_key">button_haptic_enabled</string>
+     <string name="preferences_log_verbose_key">log_verbose</string>
++    <string name="preferences_headless_aim_category_key">headless_aim_category</string>
++    <string name="preferences_headless_aim_assist_enabled_key">headless_aim_assist_enabled</string>
++    <string name="preferences_headless_aim_preset_key">headless_aim_preset</string>
++    <string name="preferences_headless_aim_resolution_key">headless_aim_resolution</string>
++    <string name="preferences_headless_aim_bitrate_key">headless_aim_bitrate</string>
++    <string name="preferences_headless_aim_strength_key">headless_aim_strength</string>
++    <string name="headless_aim_service_title">Headless AI Aim Assist</string>
++    <string name="headless_aim_service_text">Running — play on the TV. Phone screen is dark, AI is aiming.</string>
++    <string-array name="preferences_headless_aim_preset_entries">
++        <item>Fastest — 360p / 3000 kbps (recommended)</item>
++        <item>Balanced — 540p / 5000 kbps</item>
++        <item>Custom</item>
++    </string-array>
++    <string-array name="preferences_headless_aim_preset_values">
++        <item>fastest</item>
++        <item>balanced</item>
++        <item>custom</item>
++    </string-array>
++    <string-array name="preferences_headless_aim_resolution_entries">
++        <item>360p — fastest, best up close</item>
++        <item>540p — balanced</item>
++        <item>720p — slowest, best at long range</item>
++    </string-array>
++    <string-array name="preferences_headless_aim_resolution_values">
++        <item>360p</item>
++        <item>540p</item>
++        <item>720p</item>
++    </string-array>
+     <string name="preferences_import_settings_key">import_settings</string>
+     <string name="preferences_export_settings_key">export_settings</string>
+     <string name="preferences_swap_cross_moon_key">swap_cross_moon</string>
+
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/AimDetector.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/AimDetector.kt
+@@ -0,0 +1,287 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++package com.metallic.chiaki.aimassist
++
++import android.content.Context
++import android.util.Log
++import org.tensorflow.lite.DataType
++import org.tensorflow.lite.Interpreter
++import java.io.FileInputStream
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.nio.channels.FileChannel
++import kotlin.math.max
++import kotlin.math.min
++
++// One detected person. chestX/chestY are NORMALISED 0..1 in the ORIGINAL
++// 16:9 frame (640x360) — that is what the native aim core expects.
++// box* are the same frame's normalised box, for debugging only.
++data class AimDetection(
++	val chestX: Float,
++	val chestY: Float,
++	val confidence: Float,
++	val boxLeft: Float,
++	val boxTop: Float,
++	val boxRight: Float,
++	val boxBottom: Float
++)
++
++interface AimDetector
++{
++	// rgb is one 640x360 RGB888 frame from the native handoff.
++	// Returns person detections, possibly empty. Never throws: on any
++	// error return empty and log, so a detector failure can never
++	// crash the stream.
++	fun detect(rgb: ByteArray, width: Int, height: Int): List<AimDetection>
++	fun close()
++}
++
++/**
++ * Aspect ratio — read this before touching the coordinate code.
++ *
++ * The stream is ALWAYS 16:9 in headless mode: 360p = 640x360,
++ * 540p = 960x540, 720p = 1280x720. The native decoder downscales to
++ * 640x360, still 16:9. The YOLO model wants a SQUARE input (640x640),
++ * so the 16:9 frame is LETTERBOXED into the square — black bars top
++ * and bottom — never stretched, never cropped.
++ *
++ *   canvas 640x640, image 640 wide x 360 tall, placed at y offset 140.
++ *   scale = 1.0 (640/640), so model x maps straight to image x.
++ *   image_x_norm = model_x / 640
++ *   image_y_norm = (model_y - 140) / 360
++ *
++ * Worked example: a person dead-centre of the TV picture is at model
++ * (320, 320) -> image (0.5, (320-140)/360 = 0.5). A person at the very
++ * top edge of the picture is at model y = 140 -> image y = 0.0.
++ * If this mapping is ever wrong, the aim pulls to the wrong height —
++ * check it here first, not in the native aim maths.
++ */
++object LetterboxMapper
++{
++	const val MODEL_SIZE = 640
++	const val IMAGE_WIDTH = 640
++	const val IMAGE_HEIGHT = 360
++	const val OFFSET_Y = (MODEL_SIZE - IMAGE_HEIGHT) / 2 // 140
++
++	fun toImageX(modelX: Float): Float = (modelX / MODEL_SIZE).coerceIn(0f, 1f)
++	fun toImageY(modelY: Float): Float = ((modelY - OFFSET_Y) / IMAGE_HEIGHT).toFloat().coerceIn(0f, 1f)
++	// Chest point: a person box runs head-to-feet, so its centre is
++	// about waist height. The chest sits ~12% of the box height above
++	// the centre. Bigger target than the head, and the first thing the
++	// aim should learn.
++	fun chestY(modelCentreY: Float, modelBoxHeight: Float): Float =
++		toImageY(modelCentreY - 0.12f * modelBoxHeight)
++}
++
++class StubAimDetector : AimDetector
++{
++	override fun detect(rgb: ByteArray, width: Int, height: Int): List<AimDetection> = emptyList()
++	override fun close() {}
++}
++
++// Test-only detector: pretends there is always a person right of centre.
++// NOT wired into the engine — it exists so the aim plumbing can be
++// proven without a model file (see README § Testing). To use it, swap
++// it in for TfliteAimDetector in AimAssistEngine and rebuild.
++class TestAimDetector : AimDetector
++{
++	override fun detect(rgb: ByteArray, width: Int, height: Int): List<AimDetection> =
++		listOf(AimDetection(0.68f, 0.5f, 0.9f, 0.6f, 0.3f, 0.76f, 0.7f))
++	override fun close() {}
++}
++
++// YOLOv8n INT8 via TensorFlow Lite, CPU (4 threads, XNNPACK).
++// Model: export with `yolo export model=yolov8n.pt format=tflite
++// imgsz=640 int8` (no NMS — the raw [1,84,8400] output is parsed here),
++// place the resulting yolov8n_int8.tflite in src/main/assets/.
++// See model/README.md. If the model file is missing, the constructor
++// throws and AimAssistEngine falls back to StubAimDetector (no aim,
++// stream unaffected).
++class TfliteAimDetector(context: Context) : AimDetector
++{
++	companion object
++	{
++		private const val TAG = "AimDetector"
++		private const val MODEL_FILE = "yolov8n_int8.tflite"
++		private const val CONF_THRESHOLD = 0.35f
++		private const val NMS_IOU_THRESHOLD = 0.45f
++		private const val PERSON_CLASS = 0
++		private const val MAX_DETECTIONS = 10
++	}
++
++	private val interpreter: Interpreter
++	private val inputType: DataType
++	private val outputType: DataType
++	private val outputShape: IntArray
++
++	init
++	{
++		val model = loadModel(context)
++		val options = Interpreter.Options().apply {
++			numThreads = 4
++			setUseXNNPACK(true)
++		}
++		interpreter = Interpreter(model, options)
++		val inputTensor = interpreter.getInputTensor(0)
++		val outputTensor = interpreter.getOutputTensor(0)
++		inputType = inputTensor.dataType()
++		outputType = outputTensor.dataType()
++		outputShape = outputTensor.shape()
++		// Raw YOLOv8 output: [1, 84, 8400] (cx, cy, w, h + 80 classes).
++		// Anything else (e.g. an NMS export) is not parsed — fail loudly
++		// at startup instead of aiming at garbage.
++		require(outputShape.size == 3 && outputShape[1] == 84) {
++			"Unexpected YOLO output shape ${outputShape.contentToString()}; expected [1,84,8400]"
++		}
++		Log.i(TAG, "TFLite model loaded: input $inputType, output $outputType shape ${outputShape.contentToString()}")
++	}
++
++	private fun loadModel(context: Context): ByteBuffer
++	{
++		val fd = context.assets.openFd(MODEL_FILE)
++		val input = FileInputStream(fd.fileDescriptor)
++		val channel = input.channel
++		return channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
++			.order(ByteOrder.nativeOrder())
++	}
++
++	override fun detect(rgb: ByteArray, width: Int, height: Int): List<AimDetection>
++	{
++		if(width != LetterboxMapper.IMAGE_WIDTH || height != LetterboxMapper.IMAGE_HEIGHT)
++			return emptyList()
++		return try
++		{
++			val input = letterboxInput(rgb)
++			// Output must match the model's shape exactly: [1][84][8400].
++			// A flat FloatArray is rejected by the TFLite Java API.
++			val raw = Array(1) { Array(84) { FloatArray(8400) } }
++			interpreter.run(input, raw)
++			// NOTE: if the exported model has an INT8 output tensor,
++			// Interpreter.run into a FloatArray dequantises it for us
++			// (TFLite Java API). A raw int8 output would arrive here
++			// already dequantised — if a future export changes that,
++			// read the output tensor's quantizationParams and scale here.
++			parseDetections(raw[0])
++		}
++		catch(e: Exception)
++		{
++			Log.w(TAG, "Detection failed: ${e.message}")
++			emptyList()
++		}
++	}
++
++	// 640x360 RGB -> 640x640 letterboxed model input. Black bars top
++	// and bottom (140 px each). Never stretched: see LetterboxMapper.
++	private fun letterboxInput(rgb: ByteArray): ByteBuffer
++	{
++		val size = LetterboxMapper.MODEL_SIZE
++		val buf: ByteBuffer = if(inputType == DataType.FLOAT32)
++		{
++			ByteBuffer.allocateDirect(size * size * 3 * 4).order(ByteOrder.nativeOrder())
++		}
++		else
++		{
++			ByteBuffer.allocateDirect(size * size * 3).order(ByteOrder.nativeOrder())
++		}
++		val quant = interpreter.getInputTensor(0).quantizationParams()
++		for(y in 0 until size)
++		{
++			val srcY = y - LetterboxMapper.OFFSET_Y
++			for(x in 0 until size)
++			{
++				if(srcY in 0 until LetterboxMapper.IMAGE_HEIGHT)
++				{
++					val i = (srcY * LetterboxMapper.IMAGE_WIDTH + x) * 3
++					putPixel(buf, rgb[i].toInt() and 0xFF, rgb[i + 1].toInt() and 0xFF, rgb[i + 2].toInt() and 0xFF, quant)
++				}
++				else
++				{
++					putPixel(buf, 0, 0, 0, quant)
++				}
++			}
++		}
++		buf.rewind()
++		return buf
++	}
++
++	private fun putPixel(buf: ByteBuffer, r: Int, g: Int, b: Int, quant: org.tensorflow.lite.Tensor.QuantizationParams)
++	{
++		when(inputType)
++		{
++			DataType.FLOAT32 ->
++			{
++				buf.putFloat(r / 255f); buf.putFloat(g / 255f); buf.putFloat(b / 255f)
++			}
++			else ->
++			{
++				// INT8 / UINT8 quantised input: q = round(v / scale) + zeroPoint.
++				fun q(v: Int): Byte = ((v / quant.scale).toInt() + quant.zeroPoint).coerceIn(-128, 127).toByte()
++				buf.put(q(r)); buf.put(q(g)); buf.put(q(b))
++			}
++		}
++	}
++
++	private fun parseDetections(raw: Array<FloatArray>): List<AimDetection>
++	{
++		// raw layout is [84][8400]: channel c, anchor i -> raw[c][i].
++		val boxes = ArrayList<YoloBox>()
++		for(i in 0 until 8400)
++		{
++			var bestClass = -1
++			var bestScore = 0f
++			for(c in 0 until 80)
++			{
++				val s = raw[4 + c][i]
++				if(s > bestScore) { bestScore = s; bestClass = c }
++			}
++			if(bestClass != PERSON_CLASS || bestScore < CONF_THRESHOLD)
++				continue
++			val cx = raw[0][i]
++			val cy = raw[1][i]
++			val w = raw[2][i]
++			val h = raw[3][i]
++			boxes.add(YoloBox(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, bestScore, cx, cy, h))
++		}
++		boxes.sortByDescending { it.conf }
++		// Non-maximum suppression: keep the best box, drop any box that
++		// overlaps it by more than the IoU threshold (same person twice).
++		val kept = ArrayList<YoloBox>()
++		for(b in boxes)
++		{
++			if(kept.size >= MAX_DETECTIONS) break
++			val overlaps = kept.any { k -> iou(b, k) > NMS_IOU_THRESHOLD }
++			if(!overlaps) kept.add(b)
++		}
++		return kept.map {
++			AimDetection(
++				chestX = LetterboxMapper.toImageX(it.cx),
++				chestY = LetterboxMapper.chestY(it.cy, it.h),
++				confidence = it.conf,
++				boxLeft = LetterboxMapper.toImageX(it.left),
++				boxTop = LetterboxMapper.toImageY(it.top),
++				boxRight = LetterboxMapper.toImageX(it.right),
++				boxBottom = LetterboxMapper.toImageY(it.bottom)
++			)
++		}
++	}
++
++	private fun iou(a: YoloBox, b: YoloBox): Float
++	{
++		val interLeft = max(a.left, b.left)
++		val interTop = max(a.top, b.top)
++		val interRight = min(a.right, b.right)
++		val interBottom = min(a.bottom, b.bottom)
++		val inter = max(0f, interRight - interLeft) * max(0f, interBottom - interTop)
++		if(inter <= 0f) return 0f
++		val areaA = (a.right - a.left) * (a.bottom - a.top)
++		val areaB = (b.right - b.left) * (b.bottom - b.top)
++		return inter / (areaA + areaB - inter)
++	}
++
++	override fun close()
++	{
++		try { interpreter.close() } catch(_: Exception) { }
++	}
++}
++
++// One raw YOLO box in model (640x640 letterboxed) coordinates.
++private data class YoloBox(val left: Float, val top: Float, val right: Float, val bottom: Float, val conf: Float, val cx: Float, val cy: Float, val h: Float)
+
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
+@@ -0,0 +1,107 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++package com.metallic.chiaki.aimassist
++
++import android.content.Context
++import android.os.Handler
++import android.os.HandlerThread
++import android.util.Log
++import com.metallic.chiaki.session.StreamSession
++import kotlin.math.hypot
++
++// Polls the native frame handoff, runs the detector, and hands the
++// picked target to the native aim core. Runs on its own thread so a
++// slow detection can never block the controller or the stream.
++//
++// Cadence: every 66 ms (~15 Hz). The native side stores every OTHER
++// real frame (30 fps stream -> 15 stored frames/s), so polling faster
++// than this only re-reads the same frame. A frame older than the aim
++// core's 150 ms staleness limit is useless anyway — polling is the
++// right shape for gentle assist, and the wrong shape for a hard snap
++// (see README § Latency).
++class AimAssistEngine(context: Context, private val session: StreamSession)
++{
++	companion object
++	{
++		private const val TAG = "AimAssistEngine"
++		private const val POLL_INTERVAL_MS = 66L
++		private const val FRAME_BYTES = 640 * 360 * 3
++	}
++
++	private val appContext = context.applicationContext
++	private val detector: AimDetector = try
++	{
++		TfliteAimDetector(appContext)
++	}
++	catch(e: Exception)
++	{
++		// No model file yet, or the model failed to load: aim stays off
++		// (stub returns no detections) and the stream is unaffected.
++		// This is the fail-open path — check logcat for the reason.
++		Log.w(TAG, "TFLite detector unavailable, aim assist will not fire: ${e.message}")
++		StubAimDetector()
++	}
++
++	private var thread: HandlerThread? = null
++	private var handler: Handler? = null
++	private val rgb = ByteArray(FRAME_BYTES)
++	private var lastSeq: Long = -1
++	private var running = false
++	private var detectionsLogged = 0
++
++	private val pollRunnable = object : Runnable
++	{
++		override fun run()
++		{
++			if(!running) return
++			try
++			{
++				val seq = session.getAimFrame(rgb)
++				if(seq > 0 && seq != lastSeq)
++				{
++					lastSeq = seq
++					val detections = detector.detect(rgb, 640, 360)
++					if(detections.isNotEmpty())
++					{
++						// Target picker: the person whose CHEST is
++						// closest to the centre of the screen. Closest
++						// to centre, not biggest or nearest — the
++						// player is already looking at what they want
++						// to shoot.
++						val target = detections.minByOrNull {
++							hypot((it.chestX - 0.5f).toDouble(), (it.chestY - 0.5f).toDouble())
++						}!!
++						session.setAimTarget(target.chestX, target.chestY, target.confidence, seq)
++						if(detectionsLogged < 5 || detectionsLogged % 300 == 0)
++							Log.i(TAG, "Target seq=$seq chest=(${target.chestX}, ${target.chestY}) conf=${target.confidence} (${detections.size} people)")
++						detectionsLogged++
++					}
++				}
++			}
++			catch(e: Exception)
++			{
++				Log.w(TAG, "Poll failed: ${e.message}")
++			}
++			handler?.postDelayed(this, POLL_INTERVAL_MS)
++		}
++	}
++
++	fun start()
++	{
++		if(running) return
++		running = true
++		val t = HandlerThread("aim-assist-engine").apply { start() }
++		thread = t
++		handler = Handler(t.looper).also { it.post(pollRunnable) }
++		Log.i(TAG, "Aim assist engine started (detector=${detector.javaClass.simpleName})")
++	}
++
++	fun stop()
++	{
++		running = false
++		handler?.removeCallbacks(pollRunnable)
++		handler = null
++		thread?.quitSafely()
++		thread = null
++		detector.close()
++	}
++}
+
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/HeadlessAimService.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/HeadlessAimService.kt
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++package com.metallic.chiaki.aimassist
++
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.os.Build
++import android.os.IBinder
++import android.os.PowerManager
++import androidx.core.app.NotificationCompat
++import androidx.core.content.ContextCompat
++import com.metallic.chiaki.R
++
++// Foreground service for headless AI mode. Its only jobs:
++//   1. Hold a PARTIAL_WAKE_LOCK so Android does not put the CPU to
++//      sleep (and kill the stream + AI) while the screen is dark.
++//   2. Show a persistent notification so the user can see the mode is
++//      on and get back to the app.
++//
++// What it does NOT do: it cannot keep DS4 input flowing on its own.
++// Controller KeyEvents go to the resumed StreamActivity — that is why
++// v1 keeps the activity on screen (black + dim, FLAG_KEEP_SCREEN_ON)
++// instead of truly turning the screen off. True screen-off play would
++// need a different input path and is a v2 item (see README § Limits).
++// The service is the keep-alive half; the activity is the input half.
++class HeadlessAimService : Service()
++{
++	companion object
++	{
++		private const val CHANNEL_ID = "headless_aim"
++		private const val NOTIFICATION_ID = 1001
++		private const val WAKE_LOCK_TAG = "chiaki:headless-aim"
++
++		fun start(context: Context)
++		{
++			ContextCompat.startForegroundService(context, Intent(context, HeadlessAimService::class.java))
++		}
++
++		fun stop(context: Context)
++		{
++			context.stopService(Intent(context, HeadlessAimService::class.java))
++		}
++	}
++
++	private var wakeLock: PowerManager.WakeLock? = null
++
++	override fun onCreate()
++	{
++		super.onCreate()
++		val powerManager = getSystemService(POWER_SERVICE) as PowerManager
++		wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
++			setReferenceCounted(false)
++			acquire()
++		}
++		createChannel()
++		val notification = NotificationCompat.Builder(this, CHANNEL_ID)
++			.setContentTitle(getString(R.string.headless_aim_service_title))
++			.setContentText(getString(R.string.headless_aim_service_text))
++			.setSmallIcon(R.mipmap.ic_launcher)
++			.setOngoing(true)
++			.build()
++		if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
++			startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
++		else
++			startForeground(NOTIFICATION_ID, notification)
++	}
++
++	private fun createChannel()
++	{
++		if(Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
++		val channel = NotificationChannel(
++			CHANNEL_ID,
++			getString(R.string.headless_aim_service_title),
++			NotificationManager.IMPORTANCE_LOW
++		)
++		(getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
++	}
++
++	override fun onDestroy()
++	{
++		wakeLock?.let { if(it.isHeld) it.release() }
++		wakeLock = null
++		super.onDestroy()
++	}
++
++	override fun onBind(intent: Intent?): IBinder? = null
++}
