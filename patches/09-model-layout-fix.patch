@@ -1,0 +1,120 @@
+# 09-model-layout-fix.patch — LiteRT export layout fix for AimDetector.
+# The Ultralytics 8.4 LiteRT export (yolo export format=tflite imgsz=640 int8)
+# differs from the classic TF export in two ways, both silent killers:
+#   1. Input is [1,3,640,640] float32 NCHW, not [1,640,640,3] NHWC.
+#      Feeding HWC bytes to an NCHW model is accepted by TFLite and
+#      produces garbage detections. letterboxInput() now writes the
+#      layout the model actually has, detected from the input tensor.
+#   2. Box coords are normalised 0..1, not pixels 0..640. parseDetections()
+#      scales boxes whose every value is <= 1 up to pixels, so
+#      LetterboxMapper (which divides by 640) keeps working.
+# Verified against the real export: yolov8n_int8.tflite (3.5 MB, SHA256 in
+# model/README.md) detects people on bus.jpg at conf 0.88 with correct boxes.
+# Applies after patches 01-08. No other file is touched.
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/AimDetector.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/AimDetector.kt
+@@ -112,6 +112,14 @@
+ 	private val inputType: DataType
+ 	private val outputType: DataType
+ 	private val outputShape: IntArray
++	// Input layout: the LiteRT export (Ultralytics 8.4, `yolo export
++	// format=tflite`) has input [1,3,640,640] float32 — NCHW,
++	// channels-first. The classic TF export has [1,640,640,3] —
++	// NHWC, interleaved. letterboxInput() writes whichever layout
++	// this model has, detected here from the tensor shape. Feeding
++	// HWC bytes to an NCHW model is silently accepted by TFLite and
++	// produces garbage detections, so this must match.
++	private val inputNchw: Boolean
+ 
+ 	init
+ 	{
+@@ -126,6 +134,9 @@
+ 		inputType = inputTensor.dataType()
+ 		outputType = outputTensor.dataType()
+ 		outputShape = outputTensor.shape()
++		inputNchw = inputTensor.shape().contentEquals(
++			intArrayOf(1, 3, LetterboxMapper.MODEL_SIZE, LetterboxMapper.MODEL_SIZE))
++		Log.i(TAG, "TFLite model input layout: ${if(inputNchw) "NCHW [1,3,640,640]" else "NHWC [1,640,640,3]"}")
+ 		// Raw YOLOv8 output: [1, 84, 8400] (cx, cy, w, h + 80 classes).
+ 		// Anything else (e.g. an NMS export) is not parsed — fail loudly
+ 		// at startup instead of aiming at garbage.
+@@ -171,6 +182,8 @@
+ 
+ 	// 640x360 RGB -> 640x640 letterboxed model input. Black bars top
+ 	// and bottom (140 px each). Never stretched: see LetterboxMapper.
++	// Layout follows the model: NCHW writes three planes (all R,
++	// then all G, then all B); NHWC writes interleaved RGB per pixel.
+ 	private fun letterboxInput(rgb: ByteArray): ByteBuffer
+ 	{
+ 		val size = LetterboxMapper.MODEL_SIZE
+@@ -183,6 +196,30 @@
+ 			ByteBuffer.allocateDirect(size * size * 3).order(ByteOrder.nativeOrder())
+ 		}
+ 		val quant = interpreter.getInputTensor(0).quantizationParams()
++		if(inputNchw)
++		{
++			for(c in 0 until 3)
++			{
++				for(y in 0 until size)
++				{
++					val srcY = y - LetterboxMapper.OFFSET_Y
++					for(x in 0 until size)
++					{
++						if(srcY in 0 until LetterboxMapper.IMAGE_HEIGHT)
++						{
++							val i = (srcY * LetterboxMapper.IMAGE_WIDTH + x) * 3
++							putChannel(buf, rgb[i + c].toInt() and 0xFF, quant)
++						}
++						else
++						{
++							putChannel(buf, 0, quant)
++						}
++					}
++				}
++			}
++			buf.rewind()
++			return buf
++		}
+ 		for(y in 0 until size)
+ 		{
+ 			val srcY = y - LetterboxMapper.OFFSET_Y
+@@ -203,6 +240,16 @@
+ 		return buf
+ 	}
+ 
++	// One channel value for the NCHW path (same quantisation as putPixel).
++	private fun putChannel(buf: ByteBuffer, v: Int, quant: org.tensorflow.lite.Tensor.QuantizationParams)
++	{
++		when(inputType)
++		{
++			DataType.FLOAT32 -> buf.putFloat(v / 255f)
++			else -> buf.put((((v / quant.scale).toInt() + quant.zeroPoint).coerceIn(-128, 127)).toByte())
++		}
++	}
++
+ 	private fun putPixel(buf: ByteBuffer, r: Int, g: Int, b: Int, quant: org.tensorflow.lite.Tensor.QuantizationParams)
+ 	{
+ 		when(inputType)
+@@ -235,10 +282,18 @@
+ 			}
+ 			if(bestClass != PERSON_CLASS || bestScore < CONF_THRESHOLD)
+ 				continue
+-			val cx = raw[0][i]
+-			val cy = raw[1][i]
+-			val w = raw[2][i]
+-			val h = raw[3][i]
++			// Box coords: the LiteRT export normalises them to 0..1;
++			// the classic export gives pixels (0..640). A real person
++			// box is always several pixels wide, so a box whose every
++			// value is <= 1 must be normalised — scale it to pixels
++			// so LetterboxMapper (which divides by 640) keeps working.
++			// Without this the aim would pull to the top-left corner.
++			val s = if(maxOf(raw[0][i], raw[1][i], raw[2][i], raw[3][i]) <= 1f)
++				LetterboxMapper.MODEL_SIZE.toFloat() else 1f
++			val cx = raw[0][i] * s
++			val cy = raw[1][i] * s
++			val w = raw[2][i] * s
++			val h = raw[3][i] * s
+ 			boxes.add(YoloBox(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, bestScore, cx, cy, h))
+ 		}
+ 		boxes.sortByDescending { it.conf }
