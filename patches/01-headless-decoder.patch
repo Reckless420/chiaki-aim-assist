@@ -1,0 +1,580 @@
+# 01-headless-decoder.patch — Headless video capture (stock chiaki-ng 1.10.1)
+# Applies to: a CLEAN fork of streetpea/chiaki-ng (NOT the frame-gen fork).
+# Apply from the fork root:  patch -p1 < patches/01-headless-decoder.patch
+# What it does: when Headless AI is on, MediaCodec renders into an
+# AImageReader instead of the display Surface — no video is ever shown.
+# The output thread downscales every other REAL frame to 640x360 RGB
+# (16:9, same as the TV) into AimFrame for the Kotlin detector. When
+# off, the stock path is byte-for-byte unchanged, except for one stock
+# bug fix: set_surface(NULL) deadlocked on the non-recursive codec
+# mutex (and returned without unlocking). The frame-gen fork fixes the
+# same bug in its patch 01 — a merge takes ONE copy (README § Merge).
+# Also new: aim_frame.{h,c} — the latest-frame handoff + YUV->RGB
+# downscaler, dependency-free C99, host-tested (src/test/).
+# Status: written code, NOT compiled in the full app, NOT run. The
+# native aim files compile + pass 20/20 host tests (see README § Tests).
+
+--- a/android/app/src/main/cpp/video-decoder.h
++++ b/android/app/src/main/cpp/video-decoder.h
+@@ -8,8 +8,14 @@
+ #include <chiaki/thread.h>
+ #include <chiaki/log.h>
+ 
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "aim_frame.h" // latest downscaled frame for the Kotlin detector
++
+ typedef struct AMediaCodec AMediaCodec;
+ typedef struct ANativeWindow ANativeWindow;
++typedef struct AImageReader AImageReader;
+ 
+ typedef struct android_chiaki_video_decoder_t
+ {
+@@ -23,11 +29,34 @@
+ 	int32_t target_width;
+ 	int32_t target_height;
+ 	ChiakiCodec target_codec;
++
++	// --- Headless AI mode (chiaki-aim-assist, separate from frame-gen) ---
++	// When headless_enabled, MediaCodec renders into an AImageReader
++	// instead of the display Surface: no video is ever shown on the
++	// phone. The output thread downscales every other REAL frame to
++	// 640x360 RGB and stores it in aim_frame for the Kotlin detector.
++	// No generated/interpolated frames exist in this build, so there is
++	// nothing to exclude here; in a merged build the writer MUST stay
++	// on the real-frame path only (README merge rule 3).
++	bool headless_enabled; // Settings toggle, applied before codec creation
++	bool headless_failed; // reader creation failed; aim stays off, session continues
++	AImageReader *image_reader; // owned; NULL when off / after fini
++	AimFrame aim_frame; // latest downscaled frame (640x360 RGB888)
++	uint64_t aim_frame_seq; // strictly increasing, one per stored frame
++	int aim_frame_counter; // every other decoded frame is stored
++	int consecutive_image_failures; // 5 in a row = stop trying to capture
++	int32_t output_width;
++	int32_t output_height;
+ } AndroidChiakiVideoDecoder;
+ 
+ ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec);
+ void android_chiaki_video_decoder_fini(AndroidChiakiVideoDecoder *decoder);
+ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder, JNIEnv *env, jobject surface);
++// Headless AI toggle. Only takes effect before the codec is created
++// (StreamSession calls it before start()); mid-stream changes are
++// logged and take effect on the next connect. Refused below API 26:
++// AImageReader / AImage need API 26+.
++void android_chiaki_video_decoder_set_headless(AndroidChiakiVideoDecoder *decoder, bool enabled);
+ bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
+ 
+ #endif
+\ No newline at end of file
+
+--- a/android/app/src/main/cpp/video-decoder.c
++++ b/android/app/src/main/cpp/video-decoder.c
+@@ -6,9 +6,17 @@
+ 
+ #include <media/NdkMediaCodec.h>
+ #include <media/NdkMediaFormat.h>
++#include <media/NdkImage.h>
++#include <media/NdkImageReader.h> // AImageReader_* live here, not in NdkImage.h
++#include <android/api-level.h>
+ #include <android/native_window_jni.h>
+ 
+ #include <string.h>
++#include <unistd.h> // usleep, for polling AImageReader for the next image
++#include <stdlib.h> // malloc/free
++#include <time.h> // clock_gettime
++
++#include "aim_frame.h"
+ 
+ #define INPUT_BUFFER_TIMEOUT_MS 10
+ 
+@@ -23,9 +31,54 @@
+ 	decoder->target_height = target_height;
+ 	decoder->target_codec = codec;
+ 	decoder->shutdown_output = false;
++	decoder->headless_enabled = false;
++	decoder->headless_failed = false;
++	decoder->image_reader = NULL;
++	decoder->aim_frame_seq = 0;
++	decoder->aim_frame_counter = 0;
++	decoder->consecutive_image_failures = 0;
++	decoder->output_width = target_width;
++	decoder->output_height = target_height;
++	aim_frame_init(&decoder->aim_frame);
+ 	return chiaki_mutex_init(&decoder->codec_mutex, false);
+ }
+ 
++// Destroy the frame-capture AImageReader if one exists. Safe to call
++// with none. The reader owns its ANativeWindow; deleting the reader
++// releases it, so never ANativeWindow_release the reader window.
++static void destroy_image_reader(AndroidChiakiVideoDecoder *decoder)
++{
++	if(decoder->image_reader)
++	{
++		AImageReader_delete(decoder->image_reader);
++		decoder->image_reader = NULL;
++	}
++}
++
++void android_chiaki_video_decoder_set_headless(AndroidChiakiVideoDecoder *decoder, bool enabled)
++{
++	chiaki_mutex_lock(&decoder->codec_mutex);
++	if(decoder->codec)
++	{
++		// Decoder already running: the toggle takes effect on the
++		// next connect. (StreamSession calls this before start(), so
++		// in practice the codec is NULL here.)
++		CHIAKI_LOGI(decoder->log, "Headless AI toggle changed mid-stream; takes effect on next connect");
++	}
++	else
++	{
++		if(enabled && android_get_device_api_level() < 26)
++		{
++			// AImageReader / AImage need API 26+. The Settings UI
++			// hides the toggle below 26; this is the native backstop.
++			CHIAKI_LOGI(decoder->log, "Headless AI needs Android 8.0 (API 26)+; ignoring");
++			enabled = false;
++		}
++		decoder->headless_enabled = enabled;
++	}
++	chiaki_mutex_unlock(&decoder->codec_mutex);
++}
++
+ static void kill_decoder(AndroidChiakiVideoDecoder *decoder)
+ {
+ 	chiaki_mutex_lock(&decoder->codec_mutex);
+@@ -47,6 +100,7 @@
+ 	}
+ 	AMediaCodec_delete(decoder->codec);
+ 	decoder->codec = NULL;
++	destroy_image_reader(decoder);
+ 	decoder->shutdown_output = false;
+ }
+ 
+@@ -54,13 +108,20 @@
+ {
+ 	if(decoder->codec)
+ 		kill_decoder(decoder);
++	destroy_image_reader(decoder);
++	aim_frame_fini(&decoder->aim_frame);
+ 	chiaki_mutex_fini(&decoder->codec_mutex);
+ }
+ 
+ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder, JNIEnv *env, jobject surface)
+ {
+-	chiaki_mutex_lock(&decoder->codec_mutex);
+-
++	// NOTE (chiaki-aim-assist): stock 1.10.1 locked codec_mutex here and
++	// then called kill_decoder() — which locks the same NON-recursive
++	// mutex again — and returned without unlocking on the !surface
++	// path. That deadlocks the surface-removed path. The restructured
++	// version below never calls kill_decoder() while holding the lock.
++	// (The frame-gen fork fixes the same stock bug independently in its
++	// patch 01 — a later merge must take ONE copy of this fix.)
+ 	if(!surface)
+ 	{
+ 		if(decoder->codec)
+@@ -71,6 +132,99 @@
+ 		return;
+ 	}
+ 
++	chiaki_mutex_lock(&decoder->codec_mutex);
++
++	// Headless AI mode: no display surface is ever used. The codec is
++	// started once, on the AImageReader window, by the headless branch
++	// below; later surface changes are ignored (there is nothing to show).
++	if(decoder->headless_enabled)
++	{
++		if(decoder->codec)
++		{
++			CHIAKI_LOGI(decoder->log, "Headless AI mode: ignoring surface change, no video is rendered");
++			chiaki_mutex_unlock(&decoder->codec_mutex);
++			return;
++		}
++		// First start, headless: configure MediaCodec to render into
++		// the AImageReader instead of a display Surface.
++		media_status_t rr = AImageReader_new((int32_t)decoder->target_width,
++			(int32_t)decoder->target_height, AIMAGE_FORMAT_YUV_420_888, 4,
++			&decoder->image_reader);
++		if(rr != AMEDIA_OK || !decoder->image_reader)
++		{
++			CHIAKI_LOGE(decoder->log, "Headless AI: AImageReader creation failed (%d); aim assist stays off", (int)rr);
++			decoder->headless_enabled = false;
++			decoder->headless_failed = true;
++			chiaki_mutex_unlock(&decoder->codec_mutex);
++			return;
++		}
++		ANativeWindow *reader_window = NULL;
++		if(AImageReader_getWindow(decoder->image_reader, &reader_window) != AMEDIA_OK || !reader_window)
++		{
++			CHIAKI_LOGE(decoder->log, "Headless AI: AImageReader window failed; aim assist stays off");
++			destroy_image_reader(decoder);
++			decoder->headless_enabled = false;
++			decoder->headless_failed = true;
++			chiaki_mutex_unlock(&decoder->codec_mutex);
++			return;
++		}
++		decoder->window = NULL; // no display window in headless mode
++		const char *mime = chiaki_codec_is_h265(decoder->target_codec) ? "video/hevc" : "video/avc";
++		CHIAKI_LOGI(decoder->log, "Headless AI: initialising decoder with mime %s, %dx%d, no display surface",
++			mime, (int)decoder->target_width, (int)decoder->target_height);
++		decoder->codec = AMediaCodec_createDecoderByType(mime);
++		if(!decoder->codec)
++		{
++			CHIAKI_LOGE(decoder->log, "Headless AI: failed to create AMediaCodec for mime %s", mime);
++			destroy_image_reader(decoder);
++			decoder->headless_enabled = false;
++			decoder->headless_failed = true;
++			chiaki_mutex_unlock(&decoder->codec_mutex);
++			return;
++		}
++		AMediaFormat *format = AMediaFormat_new();
++		AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
++		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
++		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
++		media_status_t r = AMediaCodec_configure(decoder->codec, format, reader_window, NULL, 0);
++		AMediaFormat_delete(format);
++		if(r != AMEDIA_OK)
++		{
++			CHIAKI_LOGE(decoder->log, "Headless AI: AMediaCodec_configure() failed: %d", (int)r);
++			AMediaCodec_delete(decoder->codec);
++			decoder->codec = NULL;
++			destroy_image_reader(decoder);
++			decoder->headless_enabled = false;
++			decoder->headless_failed = true;
++			chiaki_mutex_unlock(&decoder->codec_mutex);
++			return;
++		}
++		r = AMediaCodec_start(decoder->codec);
++		if(r != AMEDIA_OK)
++		{
++			CHIAKI_LOGE(decoder->log, "Headless AI: AMediaCodec_start() failed: %d", (int)r);
++			AMediaCodec_delete(decoder->codec);
++			decoder->codec = NULL;
++			destroy_image_reader(decoder);
++			decoder->headless_enabled = false;
++			decoder->headless_failed = true;
++			chiaki_mutex_unlock(&decoder->codec_mutex);
++			return;
++		}
++		ChiakiErrorCode err = chiaki_thread_create(&decoder->output_thread, android_chiaki_video_decoder_output_thread_func, decoder);
++		if(err != CHIAKI_ERR_SUCCESS)
++		{
++			CHIAKI_LOGE(decoder->log, "Headless AI: failed to create output thread");
++			AMediaCodec_delete(decoder->codec);
++			decoder->codec = NULL;
++			destroy_image_reader(decoder);
++			decoder->headless_enabled = false;
++			decoder->headless_failed = true;
++		}
++		chiaki_mutex_unlock(&decoder->codec_mutex);
++		return;
++	}
++
+ 	if(decoder->codec)
+ 	{
+ #if __ANDROID_API__ >= 23
+@@ -195,11 +349,129 @@
+ 		ssize_t status = AMediaCodec_dequeueOutputBuffer(decoder->codec, &info, -1);
+ 		if(status >= 0)
+ 		{
+-			AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, info.size != 0);
+-			if(info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
++			if(decoder->headless_enabled && decoder->image_reader)
+ 			{
+-				CHIAKI_LOGI(decoder->log, "AMediaCodec reported EOS");
+-				break;
++				// Headless: render this buffer into the AImageReader
++				// surface (never to a display), then pull the image
++				// back out. Every OTHER real frame is downscaled to
++				// 640x360 RGB and stored for the detector; the rest
++				// are dropped after release (no queue, no stale frames).
++				bool eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
++				if(info.size != 0 && !eos)
++				{
++					AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, true);
++					AImage *image = NULL;
++					media_status_t img_status = AMEDIA_OK;
++					int tries = 0;
++					do
++					{
++						img_status = AImageReader_acquireNextImage(decoder->image_reader, &image);
++						if(img_status == AMEDIA_OK && image)
++							break;
++						if(tries++ >= 50)
++							break;
++						usleep(1000);
++					} while(1);
++					if(img_status != AMEDIA_OK || !image)
++					{
++						decoder->consecutive_image_failures++;
++						if(decoder->consecutive_image_failures >= 5)
++							CHIAKI_LOGE(decoder->log, "Headless AI: AImageReader acquire failed %d in a row; still trying",
++								decoder->consecutive_image_failures);
++						continue;
++					}
++					decoder->consecutive_image_failures = 0;
++					decoder->aim_frame_counter++;
++					if((decoder->aim_frame_counter & 1) == 0)
++					{
++						// Downscale YUV420 -> 640x360 RGB. Planes:
++						// 0 = Y, 1 = U, 2 = V. Chroma pixel stride
++						// must be 1 for the downscaler; some devices
++						// deliver interleaved chroma (stride 2) — those
++						// frames are skipped, not crashed on.
++						int32_t plane_count = 0;
++						if(AImage_getNumberOfPlanes(image, &plane_count) == AMEDIA_OK && plane_count >= 3)
++						{
++							uint8_t *y_data = NULL, *u_data = NULL, *v_data = NULL;
++							int32_t y_len = 0, u_len = 0, v_len = 0;
++							int32_t y_stride = 0, u_stride = 0, v_stride = 0;
++							int32_t u_pix = 0, v_pix = 0;
++							if(AImage_getPlaneData(image, 0, &y_data, &y_len) == AMEDIA_OK
++								&& AImage_getPlaneData(image, 1, &u_data, &u_len) == AMEDIA_OK
++								&& AImage_getPlaneData(image, 2, &v_data, &v_len) == AMEDIA_OK
++								&& AImage_getPlaneRowStride(image, 0, &y_stride) == AMEDIA_OK
++								&& AImage_getPlaneRowStride(image, 1, &u_stride) == AMEDIA_OK
++								&& AImage_getPlaneRowStride(image, 2, &v_stride) == AMEDIA_OK
++								&& AImage_getPlanePixelStride(image, 1, &u_pix) == AMEDIA_OK
++								&& AImage_getPlanePixelStride(image, 2, &v_pix) == AMEDIA_OK
++								&& u_pix == 1 && v_pix == 1)
++							{
++								// Learn the real output size from the
++								// first frame (the stream can differ
++								// from the requested target size).
++								int32_t w = 0, h = 0;
++								if(AImage_getWidth(image, &w) == AMEDIA_OK
++									&& AImage_getHeight(image, &h) == AMEDIA_OK && w > 0 && h > 0)
++								{
++									decoder->output_width = w;
++									decoder->output_height = h;
++								}
++								uint8_t *rgb = (uint8_t *)malloc(AIM_FRAME_BYTES);
++								if(rgb)
++								{
++									if(aim_yuv420_to_rgb640(y_data, y_stride, u_data, u_stride,
++										v_data, v_stride, decoder->output_width,
++										decoder->output_height, rgb))
++									{
++										struct timespec ts;
++										clock_gettime(CLOCK_MONOTONIC, &ts);
++										int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++										aim_frame_write(&decoder->aim_frame, rgb, ++decoder->aim_frame_seq, now_ms);
++										if(decoder->aim_frame_seq == 1 || decoder->aim_frame_seq % 300 == 0)
++											CHIAKI_LOGI(decoder->log, "Headless AI: captured frame %llu (%dx%d)",
++												(unsigned long long)decoder->aim_frame_seq,
++												(int)decoder->output_width, (int)decoder->output_height);
++									}
++									free(rgb);
++								}
++							}
++						}
++					}
++					AImage_delete(image);
++				}
++				else
++				{
++					AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, false);
++				}
++				if(eos)
++				{
++					CHIAKI_LOGI(decoder->log, "AMediaCodec reported EOS");
++					break;
++				}
++			}
++			else
++			{
++				AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, info.size != 0);
++				if(info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
++				{
++					CHIAKI_LOGI(decoder->log, "AMediaCodec reported EOS");
++					break;
++				}
++			}
++		}
++		else if(status == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
++		{
++			AMediaFormat *format = AMediaCodec_getOutputFormat(decoder->codec);
++			if(format)
++			{
++				int32_t w = 0, h = 0;
++				if(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &w) &&
++				   AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &h) && w > 0 && h > 0)
++				{
++					decoder->output_width = w;
++					decoder->output_height = h;
++				}
++				AMediaFormat_delete(format);
+ 			}
+ 		}
+ 		else
+@@ -218,4 +490,4 @@
+ 	CHIAKI_LOGI(decoder->log, "Video Decoder Output Thread exiting");
+ 
+ 	return NULL;
+-}
+\ No newline at end of file
++}
+
+--- a/android/app/src/main/cpp/aim_frame.h
++++ b/android/app/src/main/cpp/aim_frame.h
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++//
++// aim_frame.h — the frame handoff between the native decoder and the
++// Kotlin TFLite detector.
++//
++// Contract (this is the seam a later merge must preserve):
++//   * The native video-decoder output thread writes ONE downscaled
++//     frame here: 640x360 RGB888, ~691 KB, every other real frame.
++//   * The Kotlin AimAssistEngine polls it (see AimDetector.kt /
++//     AimAssistEngine.kt) at ~15 Hz, runs the detector, picks a target,
++//     and hands the target back via sessionSetAimTarget().
++//   * Only the latest frame is kept. If the detector is slow, frames
++//     are dropped, never queued — a queued frame is a stale frame, and
++//     a stale frame is a missed shot.
++//   * No generated / interpolated frames ever reach this buffer. In
++//     this separate build frame-gen does not exist at all; in a merged
++//     build the writer must be the REAL-frame path only (see README
++//     § Merge plan, rule 3).
++//   * Standalone C99 + pthread only: no chiaki, Android, or ML headers,
++//     so it compiles and tests on a plain Linux host.
++
++#ifndef CHIAKI_AIM_FRAME_H
++#define CHIAKI_AIM_FRAME_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <pthread.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define AIM_FRAME_WIDTH 640
++#define AIM_FRAME_HEIGHT 360
++#define AIM_FRAME_BYTES (AIM_FRAME_WIDTH * AIM_FRAME_HEIGHT * 3)
++
++typedef struct AimFrame
++{
++	uint8_t rgb[AIM_FRAME_BYTES];
++	uint64_t seq; // strictly increasing; 0 = no frame yet
++	int64_t time_ms; // CLOCK_MONOTONIC ms when written
++	bool valid;
++	pthread_mutex_t mutex;
++} AimFrame;
++
++void aim_frame_init(AimFrame *frame);
++void aim_frame_fini(AimFrame *frame);
++// Copy rgb (exactly AIM_FRAME_BYTES) in as the latest frame.
++void aim_frame_write(AimFrame *frame, const uint8_t *rgb, uint64_t seq, int64_t time_ms);
++// Copy the latest frame out. Returns false when no frame has arrived yet.
++bool aim_frame_read(AimFrame *frame, uint8_t *rgb_out, uint64_t *seq_out, int64_t *time_ms_out);
++
++// YUV420 (separate Y, U, V planes, as delivered by AImage) ->
++// downscaled RGB888 640x360, nearest-neighbour + BT.601 limited range.
++// src_w/src_h are the full decoded size (e.g. 1920x1080). Strides are
++// per-plane row strides in bytes. Chroma is 2x subsampled.
++// Returns false on a bad size/stride instead of crashing.
++bool aim_yuv420_to_rgb640(const uint8_t *y_plane, int y_stride,
++	const uint8_t *u_plane, int u_stride,
++	const uint8_t *v_plane, int v_stride,
++	int src_w, int src_h, uint8_t *rgb_out);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+
+--- a/android/app/src/main/cpp/aim_frame.c
++++ b/android/app/src/main/cpp/aim_frame.c
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++// aim_frame.c — see aim_frame.h. Single-slot latest-frame buffer +
++// YUV420 -> RGB640 downscaler (the only pixel code in the native side).
++
++#include "aim_frame.h"
++
++#include <string.h>
++
++void aim_frame_init(AimFrame *frame)
++{
++	memset(frame, 0, sizeof(*frame));
++	pthread_mutex_init(&frame->mutex, NULL);
++}
++
++void aim_frame_fini(AimFrame *frame)
++{
++	pthread_mutex_destroy(&frame->mutex);
++}
++
++void aim_frame_write(AimFrame *frame, const uint8_t *rgb, uint64_t seq, int64_t time_ms)
++{
++	pthread_mutex_lock(&frame->mutex);
++	memcpy(frame->rgb, rgb, AIM_FRAME_BYTES);
++	frame->seq = seq;
++	frame->time_ms = time_ms;
++	frame->valid = true;
++	pthread_mutex_unlock(&frame->mutex);
++}
++
++bool aim_frame_read(AimFrame *frame, uint8_t *rgb_out, uint64_t *seq_out, int64_t *time_ms_out)
++{
++	pthread_mutex_lock(&frame->mutex);
++	bool valid = frame->valid;
++	if(valid)
++	{
++		memcpy(rgb_out, frame->rgb, AIM_FRAME_BYTES);
++		if(seq_out)
++			*seq_out = frame->seq;
++		if(time_ms_out)
++			*time_ms_out = frame->time_ms;
++	}
++	pthread_mutex_unlock(&frame->mutex);
++	return valid;
++}
++
++static int clamp_u8(int v)
++{
++	return v < 0 ? 0 : (v > 255 ? 255 : v);
++}
++
++bool aim_yuv420_to_rgb640(const uint8_t *y_plane, int y_stride,
++	const uint8_t *u_plane, int u_stride,
++	const uint8_t *v_plane, int v_stride,
++	int src_w, int src_h, uint8_t *rgb_out)
++{
++	if(!y_plane || !u_plane || !v_plane || !rgb_out)
++		return false;
++	if(src_w <= 0 || src_h <= 0 || y_stride < src_w || u_stride < (src_w + 1) / 2 || v_stride < (src_w + 1) / 2)
++		return false;
++
++	for(int dy = 0; dy < AIM_FRAME_HEIGHT; dy++)
++	{
++		int sy = dy * src_h / AIM_FRAME_HEIGHT;
++		const uint8_t *y_row = y_plane + (size_t)sy * (size_t)y_stride;
++		const uint8_t *u_row = u_plane + (size_t)(sy / 2) * (size_t)u_stride;
++		const uint8_t *v_row = v_plane + (size_t)(sy / 2) * (size_t)v_stride;
++		uint8_t *out_row = rgb_out + (size_t)dy * AIM_FRAME_WIDTH * 3;
++		for(int dx = 0; dx < AIM_FRAME_WIDTH; dx++)
++		{
++			int sx = dx * src_w / AIM_FRAME_WIDTH;
++			int yy = y_row[sx];
++			int uu = u_row[sx / 2];
++			int vv = v_row[sx / 2];
++			// BT.601 limited range: Y 16..235, U/V 16..240.
++			int c = yy - 16;
++			int d = uu - 128;
++			int e = vv - 128;
++			int r = (298 * c + 409 * e + 128) >> 8;
++			int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
++			int b = (298 * c + 516 * d + 128) >> 8;
++			out_row[dx * 3 + 0] = (uint8_t)clamp_u8(r);
++			out_row[dx * 3 + 1] = (uint8_t)clamp_u8(g);
++			out_row[dx * 3 + 2] = (uint8_t)clamp_u8(b);
++		}
++	}
++	return true;
++}
