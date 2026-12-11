@@ -1,0 +1,94 @@
+# Patch 08 — "On-screen touch controls" toggle in Settings (Ashton: "Can you make a toggle for on-screen touch controls in Settings too?")
+#
+# Stock chiaki already had an "On-screen touch controls" switch, but
+# only inside the stream overlay — there was no switch for it in
+# Settings, and the touchpad-only view ignored it. This patch:
+# - Settings (preferences.xml + strings.xml): a SwitchPreference in
+#   the General category, "On-screen touch controls", bound to the
+#   existing on_screen_controls_enabled key (the same key the
+#   in-stream overlay switch and Preferences.onScreenControlsEnabled
+#   already use, in the same default SharedPreferences file — so the
+#   Settings switch, the overlay switch and the stream all share one
+#   saved value). app:defaultValue="true" so a fresh install shows ON,
+#   matching the app's own default of true; without it the Settings UI
+#   would show OFF while the stream still showed the buttons.
+# - TouchpadOnlyFragment: it only watched touchpadOnlyEnabled, so
+#   turning the master switch off would have left the touchpad-only
+#   view visible. It now also observes onScreenControlsEnabled (the
+#   base class property, already wired in StreamActivity
+#   .onAttachFragment) and shows only when BOTH are on.
+#   DefaultTouchControlsFragment already observed
+#   onScreenControlsEnabled, so it needed no change.
+# - OFF hides the touch buttons AND the touchpad view in normal video
+#   mode. ON shows them as before. Default ON — nothing changes unless
+#   Ashton turns it off. In headless mode the touch controls stay
+#   hidden regardless (patch 06) and the AI Running button still
+#   shows. DS4 input is untouched: buttons / sticks / touchpad arrive
+#   as KeyEvents / joystick motion events / captured-pointer events
+#   (patch 07), none of which go through the touch-control fragments,
+#   so the DS4 still works with the touch controls off.
+#
+# Apply after patches 01-07, from the repo root: patch -p1 < patches/08-touch-controls-toggle.patch
+diff --git a/android/app/src/main/res/values/strings.xml b/android/app/src/main/res/values/strings.xml
+--- a/android/app/src/main/res/values/strings.xml
++++ b/android/app/src/main/res/values/strings.xml
+@@ -105,6 +105,8 @@
+     <string name="preferences_motion_enabled_summary">Use device\'s motion sensors for controller motion</string>
+     <string name="preferences_button_haptic_enabled_title">Touch Haptics</string>
+     <string name="preferences_button_haptic_enabled_summary">Use phone vibration motor for short haptic feedback on button touches</string>
++    <string name="preferences_on_screen_controls_title">On-screen touch controls</string>
++    <string name="preferences_on_screen_controls_summary">Show the touch buttons and touchpad on the phone screen while streaming. Turn off to hide them and play with a physical controller only.</string>
+     <string name="alert_message_delete_registered_host">Are you sure you want to delete the registered console %s with ID %s?</string>
+     <string name="alert_message_delete_manual_host">Are you sure you want to delete the console entry for %s?</string>
+     <string name="action_keep">Keep</string>
+diff --git a/android/app/src/main/res/xml/preferences.xml b/android/app/src/main/res/xml/preferences.xml
+--- a/android/app/src/main/res/xml/preferences.xml
++++ b/android/app/src/main/res/xml/preferences.xml
+@@ -38,6 +38,13 @@
+             app:icon="@drawable/ic_button_haptic" />
+ 
+         <SwitchPreference
++            app:key="@string/preferences_on_screen_controls_enabled_key"
++            app:title="@string/preferences_on_screen_controls_title"
++            app:summary="@string/preferences_on_screen_controls_summary"
++            app:defaultValue="true"
++            app:icon="@drawable/ic_gamepad" />
++
++        <SwitchPreference
+             app:key="@string/preferences_log_verbose_key"
+             app:title="@string/preferences_log_verbose_title"
+             app:summary="@string/preferences_log_verbose_summary"
+diff --git a/android/app/src/main/java/com/metallic/chiaki/touchcontrols/TouchpadOnlyFragment.kt b/android/app/src/main/java/com/metallic/chiaki/touchcontrols/TouchpadOnlyFragment.kt
+--- a/android/app/src/main/java/com/metallic/chiaki/touchcontrols/TouchpadOnlyFragment.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/touchcontrols/TouchpadOnlyFragment.kt
+@@ -29,9 +29,29 @@
+ 	override fun onViewCreated(view: View, savedInstanceState: Bundle?)
+ 	{
+ 		super.onViewCreated(view, savedInstanceState)
++		// Patch 08: the Settings "On-screen touch controls" switch is
++		// a master switch — OFF hides this view too, even when
++		// touchpad-only mode is on. DefaultTouchControlsFragment
++		// already observes onScreenControlsEnabled; this fragment only
++		// watched touchpadOnlyEnabled, so it would have stayed
++		// visible. Both LiveData are wired in
++		// StreamActivity.onAttachFragment.
+ 		touchpadOnlyEnabled?.observe(viewLifecycleOwner, Observer {
+-			view.visibility = if(it) View.VISIBLE else View.GONE
++			touchpadOnlyVisible = it
++			updateVisibility(view)
+ 		})
++		onScreenControlsEnabled?.observe(viewLifecycleOwner, Observer {
++			onScreenControlsVisible = it
++			updateVisibility(view)
++		})
++	}
++
++	private var touchpadOnlyVisible = false
++	private var onScreenControlsVisible = true
++
++	private fun updateVisibility(view: View)
++	{
++		view.visibility = if(touchpadOnlyVisible && onScreenControlsVisible) View.VISIBLE else View.GONE
+ 	}
+ 
+ 	private fun buttonStateChanged(buttonMask: UInt) = { pressed: Boolean ->
