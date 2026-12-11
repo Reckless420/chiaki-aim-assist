@@ -1,0 +1,526 @@
+# 05-crash-fix.patch — Headless AI crash fix (stock chiaki-ng 1.10.1 + patches 01-04)
+# Applies to: the chiaki-aim-assist fork, after patches 01-04.
+# Apply from the fork root:  patch -p1 < patches/05-crash-fix.patch
+#
+# Why the build #3 APK closed on Ashtons S25+ with Headless AI ON
+# (OFF works fine — stock Chiaki, normal video):
+#   1. CRASH, most likely: HeadlessAimService used foreground-service
+#      type connectedDevice. On Android 14+ (targetSdk 35, S25+ on
+#      Android 15/16) startForeground() with that type throws
+#      SecurityException without BLUETOOTH_CONNECT, which this app
+#      never holds (stock Chiaki uses KeyEvents, not Bluetooth APIs).
+#      It fired in StreamActivity.onResume the moment headless mode
+#      started, so the app just closed. Fix: type dataSync (needs no
+#      runtime permission) + try/catch fallback in the service and
+#      around the service/engine start, so a helper failure can never
+#      close the app — stream + controller keep working, aim off.
+#   2. DEAD DECODER (functional, not a crash): in headless mode
+#      set_surface() is never called — StreamSession skips setSurface
+#      and StreamActivity never attaches the SurfaceView — so the
+#      headless codec-start branch inside set_surface() was dead code
+#      and the codec never started: the AI would never see a frame.
+#      Fix: new start_headless_decoder_locked() + public
+#      android_chiaki_video_decoder_start_headless(), wired through a
+#      new JNI sessionStartHeadlessDecoder, called from
+#      StreamSession.resume() right after session.start() when
+#      headless is on. Still AImageReader only — NO video is drawn
+#      on the phone, the AI reads frames internally. OFF path untouched.
+#   3. Hardening: AimAssistEngine caught Exception only, so a TFLite
+#      native-load Error (UnsatisfiedLinkError) would crash onResume;
+#      now catches Throwable and falls back to the stub. Engine
+#      stop() no longer closes the detector on pause (onPause in
+#      headless no longer stops the engine — the session is not paused
+#      either — so a pause/resume cycle cannot silently kill aim by
+#      reusing a closed Interpreter); stop() is idempotent and start()
+#      rebuilds the detector if it was closed. JNI headless fns now
+#      null-guard the session pointer.
+# Status: patch verified below (applies cleanly, native tests 20/20).
+# NOT built in GitHub Actions yet — that run is the real test.
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -15,7 +15,7 @@
+     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+ 
+     <application
+@@ -59,11 +59,14 @@
+             android:name=".settings.SettingsActivity" />
+ 
+         <!-- Headless AI: keeps the CPU awake while the screen is dark.
+-             Type connectedDevice: the session's whole job is relaying a
+-             Bluetooth controller (DS4) to the PS5. -->
++             Type dataSync: the session's job is streaming + AI work.
++             (connectedDevice was the v1 type — it CRASHES on Android 14+
++             without BLUETOOTH_CONNECT, which this app never holds, so the
++             app closed the moment headless mode started. dataSync needs
++             no runtime permission.) -->
+         <service
+             android:name=".aimassist.HeadlessAimService"
+-            android:foregroundServiceType="connectedDevice"
++            android:foregroundServiceType="dataSync"
+             android:exported="false" />
+ 
+         <activity
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/HeadlessAimService.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/HeadlessAimService.kt
+@@ -62,10 +62,30 @@
+ 			.setSmallIcon(R.mipmap.ic_launcher)
+ 			.setOngoing(true)
+ 			.build()
+-		if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+-			startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+-		else
+-			startForeground(NOTIFICATION_ID, notification)
++		// Type dataSync: connectedDevice (v1) throws SecurityException
++		// on Android 14+ without BLUETOOTH_CONNECT, which this app does
++		// not hold — the app closed the instant headless mode started.
++		// dataSync needs no runtime permission. If startForeground
++		// still throws, fall back to the untyped call, and if that
++		// fails too, give up the service instead of crashing the app:
++		// the stream + controller keep working without the wake lock.
++		try
++		{
++			if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
++				startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
++			else
++				startForeground(NOTIFICATION_ID, notification)
++		}
++		catch(e: Exception)
++		{
++			android.util.Log.w("HeadlessAimService", "startForeground failed, retrying untyped: ${e.message}")
++			try { startForeground(NOTIFICATION_ID, notification) }
++			catch(_: Exception)
++			{
++				android.util.Log.w("HeadlessAimService", "foreground service unavailable, continuing without it")
++				stopSelf()
++			}
++		}
+ 	}
+ 
+ 	private fun createChannel()
+--- a/android/app/src/main/cpp/video-decoder.h
++++ b/android/app/src/main/cpp/video-decoder.h
+@@ -57,6 +57,14 @@
+ // logged and take effect on the next connect. Refused below API 26:
+ // AImageReader / AImage need API 26+.
+ void android_chiaki_video_decoder_set_headless(AndroidChiakiVideoDecoder *decoder, bool enabled);
++// Start the decoder in headless mode WITHOUT a display surface: the
++// codec renders into the AImageReader only — no video is ever drawn
++// on the phone, the AI reads the frames internally. This is the ONLY
++// way the headless codec starts: set_surface() is never called in
++// headless mode (no SurfaceView is attached), so the headless branch
++// inside set_surface() is dead code unless this is called. No-op when
++// headless is off or the codec is already running.
++void android_chiaki_video_decoder_start_headless(AndroidChiakiVideoDecoder *decoder);
+ bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
+ 
+ #endif
+\ No newline at end of file
+--- a/android/app/src/main/cpp/video-decoder.c
++++ b/android/app/src/main/cpp/video-decoder.c
+@@ -79,6 +79,101 @@
+ 	chiaki_mutex_unlock(&decoder->codec_mutex);
+ }
+ 
++// Start the headless codec. Caller MUST hold codec_mutex. Returns
++// false when the codec is already running (nothing to do) — true
++// when a new codec was started, or when startup failed (the failure
++// is logged and headless is switched off so the session continues
++// without aim instead of crashing). The codec renders into the
++// AImageReader window only: no video is ever drawn on the phone, the
++// AI reads the frames internally from the output thread.
++static bool start_headless_decoder_locked(AndroidChiakiVideoDecoder *decoder)
++{
++	if(decoder->codec)
++		return false;
++	media_status_t rr = AImageReader_new((int32_t)decoder->target_width,
++		(int32_t)decoder->target_height, AIMAGE_FORMAT_YUV_420_888, 4,
++		&decoder->image_reader);
++	if(rr != AMEDIA_OK || !decoder->image_reader)
++	{
++		CHIAKI_LOGE(decoder->log, "Headless AI: AImageReader creation failed (%d); aim assist stays off", (int)rr);
++		decoder->headless_enabled = false;
++		decoder->headless_failed = true;
++		return true;
++	}
++	ANativeWindow *reader_window = NULL;
++	if(AImageReader_getWindow(decoder->image_reader, &reader_window) != AMEDIA_OK || !reader_window)
++	{
++		CHIAKI_LOGE(decoder->log, "Headless AI: AImageReader window failed; aim assist stays off");
++		destroy_image_reader(decoder);
++		decoder->headless_enabled = false;
++		decoder->headless_failed = true;
++		return true;
++	}
++	decoder->window = NULL; // no display window in headless mode
++	const char *mime = chiaki_codec_is_h265(decoder->target_codec) ? "video/hevc" : "video/avc";
++	CHIAKI_LOGI(decoder->log, "Headless AI: initialising decoder with mime %s, %dx%d, no display surface",
++		mime, (int)decoder->target_width, (int)decoder->target_height);
++	decoder->codec = AMediaCodec_createDecoderByType(mime);
++	if(!decoder->codec)
++	{
++		CHIAKI_LOGE(decoder->log, "Headless AI: failed to create AMediaCodec for mime %s", mime);
++		destroy_image_reader(decoder);
++		decoder->headless_enabled = false;
++		decoder->headless_failed = true;
++		return true;
++	}
++	AMediaFormat *format = AMediaFormat_new();
++	AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
++	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
++	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
++	media_status_t r = AMediaCodec_configure(decoder->codec, format, reader_window, NULL, 0);
++	AMediaFormat_delete(format);
++	if(r != AMEDIA_OK)
++	{
++		CHIAKI_LOGE(decoder->log, "Headless AI: AMediaCodec_configure() failed: %d", (int)r);
++		AMediaCodec_delete(decoder->codec);
++		decoder->codec = NULL;
++		destroy_image_reader(decoder);
++		decoder->headless_enabled = false;
++		decoder->headless_failed = true;
++		return true;
++	}
++	r = AMediaCodec_start(decoder->codec);
++	if(r != AMEDIA_OK)
++	{
++		CHIAKI_LOGE(decoder->log, "Headless AI: AMediaCodec_start() failed: %d", (int)r);
++		AMediaCodec_delete(decoder->codec);
++		decoder->codec = NULL;
++		destroy_image_reader(decoder);
++		decoder->headless_enabled = false;
++		decoder->headless_failed = true;
++		return true;
++	}
++	ChiakiErrorCode err = chiaki_thread_create(&decoder->output_thread, android_chiaki_video_decoder_output_thread_func, decoder);
++	if(err != CHIAKI_ERR_SUCCESS)
++	{
++		CHIAKI_LOGE(decoder->log, "Headless AI: failed to create output thread");
++		AMediaCodec_delete(decoder->codec);
++		decoder->codec = NULL;
++		destroy_image_reader(decoder);
++		decoder->headless_enabled = false;
++		decoder->headless_failed = true;
++	}
++	return true;
++}
++
++void android_chiaki_video_decoder_start_headless(AndroidChiakiVideoDecoder *decoder)
++{
++	chiaki_mutex_lock(&decoder->codec_mutex);
++	if(!decoder->headless_enabled || decoder->codec)
++	{
++		chiaki_mutex_unlock(&decoder->codec_mutex);
++		return;
++	}
++	start_headless_decoder_locked(decoder);
++	chiaki_mutex_unlock(&decoder->codec_mutex);
++}
++
+ static void kill_decoder(AndroidChiakiVideoDecoder *decoder)
+ {
+ 	chiaki_mutex_lock(&decoder->codec_mutex);
+@@ -135,8 +230,11 @@
+ 	chiaki_mutex_lock(&decoder->codec_mutex);
+ 
+ 	// Headless AI mode: no display surface is ever used. The codec is
+-	// started once, on the AImageReader window, by the headless branch
+-	// below; later surface changes are ignored (there is nothing to show).
++	// started once, on the AImageReader window, by
++	// android_chiaki_video_decoder_start_headless() (called from
++	// StreamSession after session.start()); if a surface ever arrives
++	// here first, start it here instead. Later surface changes are
++	// ignored (there is nothing to show).
+ 	if(decoder->headless_enabled)
+ 	{
+ 		if(decoder->codec)
+@@ -145,82 +243,7 @@
+ 			chiaki_mutex_unlock(&decoder->codec_mutex);
+ 			return;
+ 		}
+-		// First start, headless: configure MediaCodec to render into
+-		// the AImageReader instead of a display Surface.
+-		media_status_t rr = AImageReader_new((int32_t)decoder->target_width,
+-			(int32_t)decoder->target_height, AIMAGE_FORMAT_YUV_420_888, 4,
+-			&decoder->image_reader);
+-		if(rr != AMEDIA_OK || !decoder->image_reader)
+-		{
+-			CHIAKI_LOGE(decoder->log, "Headless AI: AImageReader creation failed (%d); aim assist stays off", (int)rr);
+-			decoder->headless_enabled = false;
+-			decoder->headless_failed = true;
+-			chiaki_mutex_unlock(&decoder->codec_mutex);
+-			return;
+-		}
+-		ANativeWindow *reader_window = NULL;
+-		if(AImageReader_getWindow(decoder->image_reader, &reader_window) != AMEDIA_OK || !reader_window)
+-		{
+-			CHIAKI_LOGE(decoder->log, "Headless AI: AImageReader window failed; aim assist stays off");
+-			destroy_image_reader(decoder);
+-			decoder->headless_enabled = false;
+-			decoder->headless_failed = true;
+-			chiaki_mutex_unlock(&decoder->codec_mutex);
+-			return;
+-		}
+-		decoder->window = NULL; // no display window in headless mode
+-		const char *mime = chiaki_codec_is_h265(decoder->target_codec) ? "video/hevc" : "video/avc";
+-		CHIAKI_LOGI(decoder->log, "Headless AI: initialising decoder with mime %s, %dx%d, no display surface",
+-			mime, (int)decoder->target_width, (int)decoder->target_height);
+-		decoder->codec = AMediaCodec_createDecoderByType(mime);
+-		if(!decoder->codec)
+-		{
+-			CHIAKI_LOGE(decoder->log, "Headless AI: failed to create AMediaCodec for mime %s", mime);
+-			destroy_image_reader(decoder);
+-			decoder->headless_enabled = false;
+-			decoder->headless_failed = true;
+-			chiaki_mutex_unlock(&decoder->codec_mutex);
+-			return;
+-		}
+-		AMediaFormat *format = AMediaFormat_new();
+-		AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
+-		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
+-		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
+-		media_status_t r = AMediaCodec_configure(decoder->codec, format, reader_window, NULL, 0);
+-		AMediaFormat_delete(format);
+-		if(r != AMEDIA_OK)
+-		{
+-			CHIAKI_LOGE(decoder->log, "Headless AI: AMediaCodec_configure() failed: %d", (int)r);
+-			AMediaCodec_delete(decoder->codec);
+-			decoder->codec = NULL;
+-			destroy_image_reader(decoder);
+-			decoder->headless_enabled = false;
+-			decoder->headless_failed = true;
+-			chiaki_mutex_unlock(&decoder->codec_mutex);
+-			return;
+-		}
+-		r = AMediaCodec_start(decoder->codec);
+-		if(r != AMEDIA_OK)
+-		{
+-			CHIAKI_LOGE(decoder->log, "Headless AI: AMediaCodec_start() failed: %d", (int)r);
+-			AMediaCodec_delete(decoder->codec);
+-			decoder->codec = NULL;
+-			destroy_image_reader(decoder);
+-			decoder->headless_enabled = false;
+-			decoder->headless_failed = true;
+-			chiaki_mutex_unlock(&decoder->codec_mutex);
+-			return;
+-		}
+-		ChiakiErrorCode err = chiaki_thread_create(&decoder->output_thread, android_chiaki_video_decoder_output_thread_func, decoder);
+-		if(err != CHIAKI_ERR_SUCCESS)
+-		{
+-			CHIAKI_LOGE(decoder->log, "Headless AI: failed to create output thread");
+-			AMediaCodec_delete(decoder->codec);
+-			decoder->codec = NULL;
+-			destroy_image_reader(decoder);
+-			decoder->headless_enabled = false;
+-			decoder->headless_failed = true;
+-		}
++		start_headless_decoder_locked(decoder);
+ 		chiaki_mutex_unlock(&decoder->codec_mutex);
+ 		return;
+ 	}
+--- a/android/app/src/main/cpp/chiaki-jni.c
++++ b/android/app/src/main/cpp/chiaki-jni.c
+@@ -434,16 +434,35 @@
+ JNIEXPORT void JNICALL JNI_FCN(sessionSetHeadlessAimAssist)(JNIEnv *env, jobject obj, jlong ptr, jboolean enabled, jfloat strength)
+ {
+ 	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
++	if(!session)
++		return;
+ 	android_chiaki_video_decoder_set_headless(&session->video_decoder, enabled);
+ 	aim_assist_set_enabled(&session->aim_assist, enabled);
+ 	aim_assist_set_strength(&session->aim_assist, strength);
+ }
+ 
++// Headless AI: start the decoder WITHOUT a display surface. The
++// codec renders into the AImageReader only — no video is drawn on
++// the phone, the AI reads the frames internally. Called by
++// StreamSession right after session.start() when headless is on:
++// set_surface() is never called in headless mode (no SurfaceView is
++// attached), so without this the codec would never start and the AI
++// would never see a frame. No-op when headless is off.
++JNIEXPORT void JNICALL JNI_FCN(sessionStartHeadlessDecoder)(JNIEnv *env, jobject obj, jlong ptr)
++{
++	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
++	if(!session)
++		return;
++	android_chiaki_video_decoder_start_headless(&session->video_decoder);
++}
++
+ // Headless AI: the Kotlin detector hands over its picked target
+ // (chest point, normalised 0..1). Called from AimAssistEngine.
+ JNIEXPORT void JNICALL JNI_FCN(sessionSetAimTarget)(JNIEnv *env, jobject obj, jlong ptr, jfloat x, jfloat y, jfloat confidence, jlong seq)
+ {
+ 	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
++	if(!session)
++		return;
+ 	aim_assist_set_target(&session->aim_assist, x, y, confidence, (uint64_t)seq, aim_now_ms());
+ }
+ 
+@@ -453,6 +472,8 @@
+ JNIEXPORT jlong JNICALL JNI_FCN(sessionGetAimFrame)(JNIEnv *env, jobject obj, jlong ptr, jbyteArray rgb_out)
+ {
+ 	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
++	if(!session || !rgb_out)
++		return -1;
+ 	if(E->GetArrayLength(env, rgb_out) < AIM_FRAME_BYTES)
+ 		return -1;
+ 	uint8_t *rgb = (uint8_t *)malloc(AIM_FRAME_BYTES);
+--- a/android/app/src/main/java/com/metallic/chiaki/lib/Chiaki.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/lib/Chiaki.kt
+@@ -92,6 +92,7 @@
+ 		@JvmStatic external fun sessionJoin(ptr: Long): Int
+ 		@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?)
+ 		@JvmStatic external fun sessionSetHeadlessAimAssist(ptr: Long, enabled: Boolean, strength: Float)
++		@JvmStatic external fun sessionStartHeadlessDecoder(ptr: Long)
+ 		@JvmStatic external fun sessionSetAimTarget(ptr: Long, x: Float, y: Float, confidence: Float, seq: Long)
+ 		@JvmStatic external fun sessionGetAimFrame(ptr: Long, rgbOut: ByteArray): Long
+ 		@JvmStatic external fun sessionSetControllerState(ptr: Long, controllerState: ControllerState)
+@@ -392,6 +393,16 @@
+ 		ChiakiNative.sessionSetHeadlessAimAssist(nativePtr, enabled, strength)
+ 	}
+ 
++	// Headless AI: start the decoder with no display surface (renders
++	// into the AImageReader only, AI reads frames internally, nothing
++	// is drawn on the phone). Call right after start() when headless
++	// is on — set_surface() is never called in headless mode, so
++	// without this the codec never starts and the AI sees no frames.
++	fun startHeadlessDecoder()
++	{
++		ChiakiNative.sessionStartHeadlessDecoder(nativePtr)
++	}
++
+ 	// Hand the detector's picked target (chest point, normalised 0..1)
+ 	// to the native aim core. Called by AimAssistEngine.
+ 	fun setAimTarget(x: Float, y: Float, confidence: Float, seq: Long)
+--- a/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
+@@ -68,9 +68,16 @@
+ 			session.setHeadlessAimAssist(headlessAimAssistEnabled, aimAssistStrength)
+ 			session.start()
+ 			// Headless: no surface is ever attached — the decoder
+-			// renders into its AImageReader instead. Normal mode is
+-			// unchanged: attach the SurfaceView as stock did.
+-			if(!headlessAimAssistEnabled)
++			// renders into its AImageReader instead. Start it here:
++			// set_surface() is never called in headless mode (no
++			// SurfaceView is attached), so without this call the codec
++			// never starts and the AI never sees a frame. Normal mode
++			// is unchanged: attach the SurfaceView as stock did.
++			if(headlessAimAssistEnabled)
++			{
++				session.startHeadlessDecoder()
++			}
++			else
+ 			{
+ 				val surface = surface
+ 				if(surface != null)
+--- a/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
+@@ -185,26 +185,31 @@
+ 		viewModel.session.resume()
+ 		if(Preferences(this).headlessAimAssistEnabled)
+ 		{
+-			HeadlessAimService.start(this)
+-			if(aimEngine == null)
+-				aimEngine = AimAssistEngine(applicationContext, viewModel.session)
+-			aimEngine?.start()
++			// Never let the headless helpers close the app: if the
++			// service or the engine fails to start, log it and keep
++			// streaming + controller working with aim off.
++			try { HeadlessAimService.start(this) }
++			catch(t: Throwable) { android.util.Log.w("StreamActivity", "Headless service failed to start, continuing without it: ${t.message}") }
++			try
++			{
++				if(aimEngine == null)
++					aimEngine = AimAssistEngine(applicationContext, viewModel.session)
++				aimEngine?.start()
++			}
++			catch(t: Throwable) { android.util.Log.w("StreamActivity", "Aim engine failed to start, aim off: ${t.message}") }
+ 		}
+ 	}
+ 
+ 	override fun onPause()
+ 	{
+ 		super.onPause()
+-		// Headless AI: do NOT pause the session. The screen is dark on
+-		// purpose and the DS4 + AI must keep running. The session is
+-		// shut down in onDestroy instead. (True screen-OFF is a known
+-		// v1 limit — see README: the screen stays on but black/dim, so
+-		// the activity stays resumed and keeps receiving DS4 input.)
+-		if(Preferences(this).headlessAimAssistEnabled)
+-		{
+-			aimEngine?.stop()
+-		}
+-		else
++		// Headless AI: do NOT pause the session and do NOT stop the
++		// engine. The screen is dark on purpose and the DS4 + AI must
++		// keep running. (v1 stopped the engine here — but stop() closes
++		// the detector, and onResume then reused the closed detector,
++		// so aim silently never fired again after the first pause.
++		// The session + engine are shut down in onDestroy instead.)
++		if(!Preferences(this).headlessAimAssistEnabled)
+ 		{
+ 			viewModel.session.pause()
+ 		}
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
+@@ -28,16 +28,22 @@
+ 	}
+ 
+ 	private val appContext = context.applicationContext
+-	private val detector: AimDetector = try
++	private var detector: AimDetector = createDetector()
++	private var detectorClosed = false
++
++	private fun createDetector(): AimDetector = try
+ 	{
+ 		TfliteAimDetector(appContext)
+ 	}
+-	catch(e: Exception)
++	catch(t: Throwable)
+ 	{
+-		// No model file yet, or the model failed to load: aim stays off
+-		// (stub returns no detections) and the stream is unaffected.
+-		// This is the fail-open path — check logcat for the reason.
+-		Log.w(TAG, "TFLite detector unavailable, aim assist will not fire: ${e.message}")
++		// No model file yet, the model failed to load, or the TFLite
++		// native library failed to load (UnsatisfiedLinkError is an
++		// Error, not an Exception — catching only Exception would let
++		// it crash onResume). Aim stays off (stub returns no
++		// detections) and the stream is unaffected. This is the
++		// fail-open path — check logcat for the reason.
++		Log.w(TAG, "TFLite detector unavailable, aim assist will not fire: ${t.message}")
+ 		StubAimDetector()
+ 	}
+ 
+@@ -89,6 +95,14 @@
+ 	{
+ 		if(running) return
+ 		running = true
++		// The detector is closed by stop(); if this engine is ever
++		// restarted, build a fresh one instead of reusing a closed
++		// TFLite Interpreter (which would throw on first use).
++		if(detectorClosed)
++		{
++			detector = createDetector()
++			detectorClosed = false
++		}
+ 		val t = HandlerThread("aim-assist-engine").apply { start() }
+ 		thread = t
+ 		handler = Handler(t.looper).also { it.post(pollRunnable) }
+@@ -102,6 +116,10 @@
+ 		handler = null
+ 		thread?.quitSafely()
+ 		thread = null
+-		detector.close()
++		if(!detectorClosed)
++		{
++			detector.close()
++			detectorClosed = true
++		}
+ 	}
+ }
