@@ -1,0 +1,490 @@
+# 10-aim-fix.patch — Why the aim never fired in build #8 (zero pull, not weak pull)
+# Apply from the fork root:  patch -p1 < patches/10-aim-fix.patch
+#
+# PROOF (Ashton's session log, BO2 test 2026-12-10 23:16, build #8): the
+# session ran for minutes (heartbeats, audio flowing) and the decoder
+# log shows 'Headless AI: initialising decoder ... 960x540' but NEVER
+# 'Headless AI: captured frame'. Zero frames reached the detector, so
+# the model never saw the game — even though the button said AI Running
+# and the model was loaded. The model itself is fine (verified on the
+# exact pipeline: detects people 27-180px tall at 0.73-0.89, dark scenes OK).
+#
+# Root cause: the decoder output thread required chroma pixel stride 1
+# and silently skipped every frame otherwise. Qualcomm MediaCodec
+# decoders (S25+) deliver interleaved NV12 chroma, pixel stride 2.
+# This patch: (1) stride-aware YUV->RGB (stride 1 or 2), with skipped
+# frames counted + logged instead of vanishing; (2) target staleness
+# 150->250 ms (phone inference + poll gap killed most targets); (3)
+# steady 33 ms controller resend while headless aim is on, so the
+# correction runs on a still stick (it only ran on input events before,
+# and only by accident via the motion sensors); (4) on-screen debug
+# readout under the AI button (Frames / Det / Target / Infer) + a
+# no-frames watchdog log, so this can never fail silently again.
+# Status: code written, native tests pass, NOT compiled in the full app,
+# NOT run on a phone. The GitHub build is the real test.
+#
+--- a/android/app/src/main/cpp/aim_assist.h
++++ b/android/app/src/main/cpp/aim_assist.h
+@@ -44,7 +44,12 @@
+ // should not start pulling the aim.
+ #define AIM_ASSIST_L2_THRESHOLD 64
+ // A target older than this is stale: the enemy has moved on.
+-#define AIM_ASSIST_TARGET_STALE_MS 150
++// Was 150 ms: with phone inference (~100-300 ms) plus the 66 ms
++// poll gap, a target was usually already stale when the next one
++// arrived, so the pull kept dying between detections. 250 ms keeps
++// the pull alive between detections for slow/close bots; a fast
++// bot can still outrun a 250 ms-old picture — that is the trade-off.
++#define AIM_ASSIST_TARGET_STALE_MS 250
+ // Minimum confidence (0-1) a detection needs before it may move the stick.
+ #define AIM_ASSIST_MIN_CONFIDENCE 0.35f
+ // Error smaller than this (normalised screen units) counts as "on
+--- a/android/app/src/main/cpp/aim_frame.c
++++ b/android/app/src/main/cpp/aim_frame.c
+@@ -49,14 +49,19 @@
+ }
+ 
+ bool aim_yuv420_to_rgb640(const uint8_t *y_plane, int y_stride,
+-	const uint8_t *u_plane, int u_stride,
+-	const uint8_t *v_plane, int v_stride,
++	const uint8_t *u_plane, int u_stride, int u_pixel_stride,
++	const uint8_t *v_plane, int v_stride, int v_pixel_stride,
+ 	int src_w, int src_h, uint8_t *rgb_out)
+ {
+ 	if(!y_plane || !u_plane || !v_plane || !rgb_out)
+ 		return false;
+ 	if(src_w <= 0 || src_h <= 0 || y_stride < src_w || u_stride < (src_w + 1) / 2 || v_stride < (src_w + 1) / 2)
+ 		return false;
++	// Chroma pixel stride: 1 = planar I420, 2 = interleaved NV12/NV21.
++	// Anything else is not a layout this downscaler understands.
++	if((u_pixel_stride != 1 && u_pixel_stride != 2)
++		|| (v_pixel_stride != 1 && v_pixel_stride != 2))
++		return false;
+ 
+ 	for(int dy = 0; dy < AIM_FRAME_HEIGHT; dy++)
+ 	{
+@@ -69,8 +74,13 @@
+ 		{
+ 			int sx = dx * src_w / AIM_FRAME_WIDTH;
+ 			int yy = y_row[sx];
+-			int uu = u_row[sx / 2];
+-			int vv = v_row[sx / 2];
++			// Chroma is 2x subsampled AND strided: sample (sx/2) is
++			// at byte offset (sx/2)*pixel_stride in its plane. For
++			// stride 2 (interleaved NV12) the V plane's data pointer
++			// already points at the first V byte, so the same
++			// indexing reads the right sample in both layouts.
++			int uu = u_row[(sx / 2) * u_pixel_stride];
++			int vv = v_row[(sx / 2) * v_pixel_stride];
+ 			// BT.601 limited range: Y 16..235, U/V 16..240.
+ 			int c = yy - 16;
+ 			int d = uu - 128;
+--- a/android/app/src/main/cpp/aim_frame.h
++++ b/android/app/src/main/cpp/aim_frame.h
+@@ -55,10 +55,16 @@
+ // downscaled RGB888 640x360, nearest-neighbour + BT.601 limited range.
+ // src_w/src_h are the full decoded size (e.g. 1920x1080). Strides are
+ // per-plane row strides in bytes. Chroma is 2x subsampled.
++// u_pixel_stride / v_pixel_stride are the per-plane PIXEL strides:
++// 1 for planar I420, 2 for interleaved NV12/NV21 (the form Qualcomm
++// MediaCodec decoders deliver on most phones, including the S25+).
++// Patch 10: the old code required pixel stride 1 and the caller
++// silently skipped every frame on stride-2 devices — the detector
++// never saw a frame and the aim never fired, with no log at all.
+ // Returns false on a bad size/stride instead of crashing.
+ bool aim_yuv420_to_rgb640(const uint8_t *y_plane, int y_stride,
+-	const uint8_t *u_plane, int u_stride,
+-	const uint8_t *v_plane, int v_stride,
++	const uint8_t *u_plane, int u_stride, int u_pixel_stride,
++	const uint8_t *v_plane, int v_stride, int v_pixel_stride,
+ 	int src_w, int src_h, uint8_t *rgb_out);
+ 
+ #ifdef __cplusplus
+--- a/android/app/src/main/cpp/video-decoder.c
++++ b/android/app/src/main/cpp/video-decoder.c
+@@ -36,6 +36,7 @@
+ 	decoder->image_reader = NULL;
+ 	decoder->aim_frame_seq = 0;
+ 	decoder->aim_frame_counter = 0;
++	decoder->aim_frame_skipped = 0;
+ 	decoder->consecutive_image_failures = 0;
+ 	decoder->output_width = target_width;
+ 	decoder->output_height = target_height;
+@@ -408,10 +409,19 @@
+ 					if((decoder->aim_frame_counter & 1) == 0)
+ 					{
+ 						// Downscale YUV420 -> 640x360 RGB. Planes:
+-						// 0 = Y, 1 = U, 2 = V. Chroma pixel stride
+-						// must be 1 for the downscaler; some devices
+-						// deliver interleaved chroma (stride 2) — those
+-						// frames are skipped, not crashed on.
++						// 0 = Y, 1 = U, 2 = V. Chroma pixel stride is
++						// 1 on planar (I420) devices and 2 on
++						// interleaved (NV12/NV21) devices — Qualcomm
++						// MediaCodec decoders, including the S25+,
++						// deliver stride 2. Patch 10: the old code
++						// required stride 1, so on stride-2 phones
++						// EVERY frame was skipped here with no log at
++						// all — the detector never saw a frame and the
++						// aim never fired, while everything else
++						// looked fine (build #8, BO2 test). The
++						// downscaler now takes both strides, and any
++						// frame that still cannot be used is counted
++						// and logged instead of vanishing silently.
+ 						int32_t plane_count = 0;
+ 						if(AImage_getNumberOfPlanes(image, &plane_count) == AMEDIA_OK && plane_count >= 3)
+ 						{
+@@ -419,15 +429,16 @@
+ 							int32_t y_len = 0, u_len = 0, v_len = 0;
+ 							int32_t y_stride = 0, u_stride = 0, v_stride = 0;
+ 							int32_t u_pix = 0, v_pix = 0;
+-							if(AImage_getPlaneData(image, 0, &y_data, &y_len) == AMEDIA_OK
++							bool planes_ok =
++								AImage_getPlaneData(image, 0, &y_data, &y_len) == AMEDIA_OK
+ 								&& AImage_getPlaneData(image, 1, &u_data, &u_len) == AMEDIA_OK
+ 								&& AImage_getPlaneData(image, 2, &v_data, &v_len) == AMEDIA_OK
+ 								&& AImage_getPlaneRowStride(image, 0, &y_stride) == AMEDIA_OK
+ 								&& AImage_getPlaneRowStride(image, 1, &u_stride) == AMEDIA_OK
+ 								&& AImage_getPlaneRowStride(image, 2, &v_stride) == AMEDIA_OK
+ 								&& AImage_getPlanePixelStride(image, 1, &u_pix) == AMEDIA_OK
+-								&& AImage_getPlanePixelStride(image, 2, &v_pix) == AMEDIA_OK
+-								&& u_pix == 1 && v_pix == 1)
++								&& AImage_getPlanePixelStride(image, 2, &v_pix) == AMEDIA_OK;
++							if(planes_ok && (u_pix == 1 || u_pix == 2) && (v_pix == 1 || v_pix == 2))
+ 							{
+ 								// Learn the real output size from the
+ 								// first frame (the stream can differ
+@@ -442,22 +453,48 @@
+ 								uint8_t *rgb = (uint8_t *)malloc(AIM_FRAME_BYTES);
+ 								if(rgb)
+ 								{
+-									if(aim_yuv420_to_rgb640(y_data, y_stride, u_data, u_stride,
+-										v_data, v_stride, decoder->output_width,
++									if(aim_yuv420_to_rgb640(y_data, y_stride, u_data, u_stride, u_pix,
++										v_data, v_stride, v_pix, decoder->output_width,
+ 										decoder->output_height, rgb))
+ 									{
+ 										struct timespec ts;
+ 										clock_gettime(CLOCK_MONOTONIC, &ts);
+ 										int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+ 										aim_frame_write(&decoder->aim_frame, rgb, ++decoder->aim_frame_seq, now_ms);
+-										if(decoder->aim_frame_seq == 1 || decoder->aim_frame_seq % 300 == 0)
++										if(decoder->aim_frame_seq == 1)
++											CHIAKI_LOGI(decoder->log, "Headless AI: first frame captured (%dx%d, chroma pixel stride u=%d v=%d)",
++												(int)decoder->output_width, (int)decoder->output_height,
++												(int)u_pix, (int)v_pix);
++										if(decoder->aim_frame_seq % 300 == 0)
+ 											CHIAKI_LOGI(decoder->log, "Headless AI: captured frame %llu (%dx%d)",
+ 												(unsigned long long)decoder->aim_frame_seq,
+ 												(int)decoder->output_width, (int)decoder->output_height);
+ 									}
++									else
++									{
++										decoder->aim_frame_skipped++;
++										if(decoder->aim_frame_skipped == 1 || decoder->aim_frame_skipped % 300 == 0)
++											CHIAKI_LOGE(decoder->log, "Headless AI: downscaler rejected %llu frames (size/stride); aim cannot fire",
++												(unsigned long long)decoder->aim_frame_skipped);
++									}
+ 									free(rgb);
+ 								}
+ 							}
++							else
++							{
++								decoder->aim_frame_skipped++;
++								if(decoder->aim_frame_skipped == 1 || decoder->aim_frame_skipped % 300 == 0)
++									CHIAKI_LOGE(decoder->log, "Headless AI: unusable frame planes (planes_ok=%d, chroma pixel stride u=%d v=%d); %llu frames skipped, aim cannot fire",
++										(int)planes_ok, (int)u_pix, (int)v_pix,
++										(unsigned long long)decoder->aim_frame_skipped);
++							}
++						}
++						else
++						{
++							decoder->aim_frame_skipped++;
++							if(decoder->aim_frame_skipped == 1 || decoder->aim_frame_skipped % 300 == 0)
++								CHIAKI_LOGE(decoder->log, "Headless AI: image has %d planes, need 3; %llu frames skipped, aim cannot fire",
++									(int)plane_count, (unsigned long long)decoder->aim_frame_skipped);
+ 						}
+ 					}
+ 					AImage_delete(image);
+--- a/android/app/src/main/cpp/video-decoder.h
++++ b/android/app/src/main/cpp/video-decoder.h
+@@ -44,6 +44,7 @@
+ 	AimFrame aim_frame; // latest downscaled frame (640x360 RGB888)
+ 	uint64_t aim_frame_seq; // strictly increasing, one per stored frame
+ 	int aim_frame_counter; // every other decoded frame is stored
++	uint64_t aim_frame_skipped; // frames that could not be used (bad planes/strides); patch 10 logs these
+ 	int consecutive_image_failures; // 5 in a row = stop trying to capture
+ 	int32_t output_width;
+ 	int32_t output_height;
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
+@@ -15,7 +15,7 @@
+ // Cadence: every 66 ms (~15 Hz). The native side stores every OTHER
+ // real frame (30 fps stream -> 15 stored frames/s), so polling faster
+ // than this only re-reads the same frame. A frame older than the aim
+-// core's 150 ms staleness limit is useless anyway — polling is the
++// core's 250 ms staleness limit is useless anyway — polling is the
+ // right shape for gentle assist, and the wrong shape for a hard snap
+ // (see README § Latency).
+ class AimAssistEngine(context: Context, private val session: StreamSession)
+@@ -62,6 +62,31 @@
+ 	val aimAvailable: Boolean get() = detector !is StubAimDetector
+ 	private var detectionsLogged = 0
+ 
++	// Patch 10: debug readout for the on-screen HUD (see
++	// StreamActivity). These are the numbers that answer "is the AI
++	// actually seeing the game?" without logcat: framesSeen stays 0
++	// when the decoder delivers nothing (build #8 bug — every frame
++	// was silently skipped on chroma stride 2); detectionsTotal
++	// stays 0 when the model sees frames but finds no people.
++	@Volatile var framesSeen: Long = 0
++		// Last frame sequence the poll loop has seen (0 = none yet).
++		private set
++	@Volatile var detectionsTotal: Long = 0
++		// People found in total, across all polls.
++		private set
++	@Volatile var lastTargetConfidence: Float = 0f
++		// Confidence of the last picked target (0 = no target yet).
++		private set
++	@Volatile var lastDetectMs: Long = 0
++		// How long the last detect() call took (inference time).
++		private set
++	@Volatile var hasFreshTarget: Boolean = false
++		// True when a target was picked within the last 500 ms.
++		private set
++	private var engineStartMs: Long = 0
++	private var lastNoFrameWarnMs: Long = 0
++	private var lastTargetAtMs: Long = 0
++
+ 	private val pollRunnable = object : Runnable
+ 	{
+ 		override fun run()
+@@ -73,9 +98,13 @@
+ 				if(seq > 0 && seq != lastSeq)
+ 				{
+ 					lastSeq = seq
++					framesSeen = seq
++					val t0 = android.os.SystemClock.uptimeMillis()
+ 					val detections = detector.detect(rgb, 640, 360)
++					lastDetectMs = android.os.SystemClock.uptimeMillis() - t0
+ 					if(detections.isNotEmpty())
+ 					{
++						detectionsTotal += detections.size
+ 						// Target picker: the person whose CHEST is
+ 						// closest to the centre of the screen. Closest
+ 						// to centre, not biggest or nearest — the
+@@ -85,10 +114,42 @@
+ 							hypot((it.chestX - 0.5f).toDouble(), (it.chestY - 0.5f).toDouble())
+ 						}!!
+ 						session.setAimTarget(target.chestX, target.chestY, target.confidence, seq)
++						lastTargetConfidence = target.confidence
++						lastTargetAtMs = android.os.SystemClock.uptimeMillis()
++						hasFreshTarget = true
+ 						if(detectionsLogged < 5 || detectionsLogged % 300 == 0)
+ 							Log.i(TAG, "Target seq=$seq chest=(${target.chestX}, ${target.chestY}) conf=${target.confidence} (${detections.size} people)")
+ 						detectionsLogged++
+ 					}
++					else
++					{
++						// No people in this frame. The target is NOT
++						// cleared here — the native core lets it go
++						// stale on its own (250 ms) — but the HUD must
++						// know the target is gone.
++						if(android.os.SystemClock.uptimeMillis() - lastTargetAtMs > 500)
++							hasFreshTarget = false
++					}
++				}
++				else if(seq <= 0)
++				{
++					// Patch 10: the decoder has delivered no frame
++					// yet. In build #8 this lasted the whole session
++					// with no log anywhere — warn loudly so it can
++					// never fail silently again.
++					val now = android.os.SystemClock.uptimeMillis()
++					if(now - engineStartMs > 5000 && now - lastNoFrameWarnMs > 10000)
++					{
++						lastNoFrameWarnMs = now
++						Log.w(TAG, "No frames from decoder after ${(now - engineStartMs) / 1000}s — detector has nothing to read, aim cannot fire (check 'captured frame' / 'skipped' in the session log)")
++					}
++				}
++				else
++				{
++					// Same frame as last poll: nothing new to detect.
++					// Still refresh the fresh-target flag from age.
++					if(android.os.SystemClock.uptimeMillis() - lastTargetAtMs > 500)
++						hasFreshTarget = false
+ 				}
+ 			}
+ 			catch(e: Exception)
+@@ -103,6 +164,8 @@
+ 	{
+ 		if(running) return
+ 		running = true
++		engineStartMs = android.os.SystemClock.uptimeMillis()
++		lastNoFrameWarnMs = 0
+ 		// The detector is closed by stop(); if this engine is ever
+ 		// restarted, build a fresh one instead of reusing a closed
+ 		// TFLite Interpreter (which would throw on first use).
+--- a/android/app/src/main/java/com/metallic/chiaki/session/StreamInput.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/session/StreamInput.kt
+@@ -173,6 +173,27 @@
+ 	}
+ 
+ 	private val motionLifecycleObserver = object: LifecycleObserver {
++		// Patch 10: steady controller resend while headless aim is
++		// on. sessionSetControllerState — the ONLY place the aim
++		// correction is applied — only runs when an input event
++		// arrives. Hold L2, hold the stick still, and no events
++		// arrive at all, so the pull never runs even with a live
++		// target (it only worked by accident before, because the
++		// motion sensors fire at 250 Hz when Motion is on — turn
++		// Motion off and the aim dies). Re-sending the current
++		// state every 33 ms (~30 Hz) keeps the correction running
++		// on a still stick. Gated on headless aim so normal mode
++		// is byte-for-byte unchanged.
++		private val resendHandler = Handler(Looper.getMainLooper())
++		private val resendRunnable = object : Runnable
++		{
++			override fun run()
++			{
++				controllerStateUpdated()
++				resendHandler.postDelayed(this, 33)
++			}
++		}
++
+ 		@OnLifecycleEvent(Lifecycle.Event.ON_RESUME)
+ 		fun onResume()
+ 		{
+@@ -185,6 +206,11 @@
+ 			).forEach {
+ 				sensorManager.registerListener(sensorEventListener, it, samplingPeriodUs)
+ 			}
++			if(preferences.headlessAimAssistEnabled)
++			{
++				resendHandler.removeCallbacks(resendRunnable)
++				resendHandler.post(resendRunnable)
++			}
+ 		}
+ 
+ 		@OnLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+@@ -192,6 +218,7 @@
+ 		{
+ 			val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+ 			sensorManager.unregisterListener(sensorEventListener)
++			resendHandler.removeCallbacks(resendRunnable)
+ 		}
+ 	}
+ 
+--- a/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
+@@ -70,6 +70,21 @@
+ 	// and no settings auto-switch happen when Ashton taps the button.
+ 	private var aimPaused = false
+ 
++	// Patch 10: headless debug readout (headlessDebugText). Updated
++	// twice a second while headless is on, so Ashton can see on the
++	// phone itself whether the AI is getting frames and finding
++	// people — no logcat, no PC needed. Stopped when the activity
++	// pauses so it never runs in the background.
++	private val debugHandler = Handler(Looper.getMainLooper())
++	private val debugRunnable = object : Runnable
++	{
++		override fun run()
++		{
++			updateHeadlessDebug()
++			debugHandler.postDelayed(this, 500)
++		}
++	}
++
+ 	private val uiVisibilityHandler = Handler(Looper.getMainLooper())
+ 
+ 	// Patch 07: true while the stream wants pointer capture (see below).
+@@ -212,6 +227,7 @@
+ 			window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+ 			binding.headlessAimButton.visibility = View.VISIBLE
+ 			binding.headlessAimButton.setOnClickListener { toggleHeadlessAim() }
++			binding.headlessDebugText.visibility = View.VISIBLE
+ 			updateHeadlessButton()
+ 		}
+ 		else
+@@ -278,12 +294,15 @@
+ 			}
+ 			catch(t: Throwable) { android.util.Log.w("StreamActivity", "Aim engine failed to start, aim off: ${t.message}") }
+ 			updateHeadlessButton()
++			debugHandler.removeCallbacks(debugRunnable)
++			debugHandler.post(debugRunnable)
+ 		}
+ 	}
+ 
+ 	override fun onPause()
+ 	{
+ 		super.onPause()
++		debugHandler.removeCallbacks(debugRunnable)
+ 		// Patch 07: release pointer capture and lift any captured
+ 		// touchpad touch when the activity pauses, so a touch the
+ 		// user was holding on the DS4 touchpad cannot stick in the
+@@ -308,6 +327,7 @@
+ 	override fun onDestroy()
+ 	{
+ 		super.onDestroy()
++		debugHandler.removeCallbacks(debugRunnable)
+ 		streamPointerCaptureWanted = false
+ 		binding.surfaceView.releasePointerCapture()
+ 		binding.root.releasePointerCapture()
+@@ -359,6 +379,29 @@
+ 			if(running) android.graphics.Color.parseColor("#2E7D32") else android.graphics.Color.parseColor("#424242"))
+ 	}
+ 
++	// Patch 10: debug readout under the AI button. Read it like this:
++	//   Frames: 0   -> the decoder is delivering NOTHING to the AI
++	//                  (the build #8 bug). Aim cannot fire at all.
++	//   Frames: 450 -> frames are flowing; if Det stays 0 the model
++	//                  sees the picture but finds no people in it.
++	//   Target: YES -> a bot is locked right now (confidence shown);
++	//                  hold L2 and the stick should pull.
++	//   Infer: how long one detection takes — over ~250 ms the aim
++	//          starts lagging behind moving bots.
++	private fun updateHeadlessDebug()
++	{
++		if(!Preferences(this).headlessAimAssistEnabled) return
++		val engine = aimEngine
++		binding.headlessDebugText.text = if(engine == null)
++			"AI: starting…"
++		else if(engine.framesSeen == 0L)
++			"Frames: 0 — NO FRAMES FROM DECODER\nAim cannot fire (see session log)"
++		else if(engine.hasFreshTarget)
++			"Frames: ${engine.framesSeen}  Det: ${engine.detectionsTotal}  Infer: ${engine.lastDetectMs}ms\nTarget: YES  conf ${"%.2f".format(engine.lastTargetConfidence)}"
++		else
++			"Frames: ${engine.framesSeen}  Det: ${engine.detectionsTotal}  Infer: ${engine.lastDetectMs}ms\nTarget: NO — aim has nothing to pull to"
++	}
++
+ 	private fun toggleHeadlessAim()
+ 	{
+ 		// Runtime-only toggle: pauses / resumes the AI for this
+--- a/android/app/src/main/res/layout/activity_stream.xml
++++ b/android/app/src/main/res/layout/activity_stream.xml
+@@ -141,4 +141,23 @@
+         android:paddingRight="20dp"
+         android:textColor="#FFFFFF" />
+ 
++    <!-- Patch 10: headless debug readout. Small dim text under the
++         button, headless mode only. It answers "is the AI actually
++         seeing the game?" on the phone itself, with no logcat and no
++         PC: Frames = frames the decoder has delivered to the
++         detector (0 = the build #8 bug, frames silently skipped);
++         Det = people found so far; Target = whether a target is
++         live right now and its confidence; Infer = last detection
++         time. Updated twice a second by StreamActivity. -->
++    <TextView
++        android:id="@+id/headlessDebugText"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_gravity="top|center_horizontal"
++        android:layout_marginTop="104dp"
++        android:visibility="gone"
++        android:textSize="12sp"
++        android:textColor="#AAAAAA"
++        android:gravity="center" />
++
+ </FrameLayout>
+\ No newline at end of file
