@@ -1,0 +1,238 @@
+# Patch 06 — on-screen headless AI button (Ashton: "Can it be a button you press on the screen")
+#
+# The foreground-service notification uses a LOW importance channel
+# (no status-bar icon, easy to miss in the shade), and Ashton could
+# not find it. This adds a small button on the black headless screen
+# instead: green "AI Running" + preset, grey "AI Paused — tap to
+# resume". Tapping pauses / resumes the aim for this stream only
+# (runtime toggle — the saved Preferences toggle is NOT flipped, so
+# no reconnect and no settings auto-switch). The touch-control
+# buttons are hidden in headless mode (DS4 is the input). No video is
+# drawn — the screen stays black, only the button is lit (brightness
+# raised 0.01 -> 0.08 so the button can be read; AMOLED black stays
+# off). The notification is kept, and its channel importance is raised
+# LOW -> DEFAULT so its icon shows (existing installs keep the old
+# channel until a fresh install / data clear). Normal video mode is
+# untouched — the button is never shown there.
+#
+# Apply after patches 01-05, from the repo root: patch -p1 < patches/06-onscreen-button.patch
+diff --git a/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt b/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
+@@ -52,6 +52,14 @@
+ 	private val rgb = ByteArray(FRAME_BYTES)
+ 	private var lastSeq: Long = -1
+ 	private var running = false
++
++	// Patch 06: state for the on-screen headless button.
++	// isRunning = the poll loop is alive. aimAvailable = a real model
++	// is loaded — false while the model file is missing (stub detector:
++	// the engine runs and the button shows "AI Running", but no aim
++	// can fire until yolov8n_int8.tflite is added; the button says so).
++	val isRunning: Boolean get() = running
++	val aimAvailable: Boolean get() = detector !is StubAimDetector
+ 	private var detectionsLogged = 0
+ 
+ 	private val pollRunnable = object : Runnable
+diff --git a/android/app/src/main/java/com/metallic/chiaki/aimassist/HeadlessAimService.kt b/android/app/src/main/java/com/metallic/chiaki/aimassist/HeadlessAimService.kt
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/HeadlessAimService.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/HeadlessAimService.kt
+@@ -94,7 +94,14 @@
+ 		val channel = NotificationChannel(
+ 			CHANNEL_ID,
+ 			getString(R.string.headless_aim_service_title),
+-			NotificationManager.IMPORTANCE_LOW
++			// Patch 06: was IMPORTANCE_LOW — a LOW channel shows no
++			// status-bar icon and is easy to miss in the shade, which
++			// is why Ashton never saw the "Running" notification.
++			// DEFAULT shows the icon. (A channel created by an older
++			// build keeps its old importance until the app is freshly
++			// installed / data cleared — the on-screen button in
++			// StreamActivity is the reliable indicator regardless.)
++			NotificationManager.IMPORTANCE_DEFAULT
+ 		)
+ 		(getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
+ 	}
+diff --git a/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt b/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
+--- a/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
+@@ -160,6 +160,17 @@
+ 
+ 	// Headless AI frame handoff, used by AimAssistEngine.
+ 	fun getAimFrame(rgb: ByteArray): Long = session?.getAimFrame(rgb) ?: -1
++
++	// Patch 06: runtime aim on/off for the on-screen headless button.
++	// This only flips the native aim core + engine state for this
++	// stream — it does NOT touch the saved Preferences toggle, so the
++	// low-res headless profile stays as it is and no reconnect is
++	// needed. Turning it back on re-enables the native aim core; the
++	// engine is restarted by StreamActivity.
++	fun setAimEnabled(enabled: Boolean)
++	{
++		session?.setHeadlessAimAssist(enabled, aimAssistStrength)
++	}
+ 	fun setAimTarget(x: Float, y: Float, confidence: Float, seq: Long)
+ 	{
+ 		session?.setAimTarget(x, y, confidence, seq)
+diff --git a/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt b/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
+--- a/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
+@@ -64,6 +64,12 @@
+ 	// setup while the AI keeps working.
+ 	private var aimEngine: AimAssistEngine? = null
+ 
++	// Patch 06: runtime aim pause for the on-screen headless button.
++	// This is NOT the saved Preferences toggle — flipping it here
++	// only pauses / resumes the AI for this stream, so no reconnect
++	// and no settings auto-switch happen when Ashton taps the button.
++	private var aimPaused = false
++
+ 	private val uiVisibilityHandler = Handler(Looper.getMainLooper())
+ 
+ 	override fun onCreate(savedInstanceState: Bundle?)
+@@ -133,9 +139,22 @@
+ 		{
+ 			binding.surfaceView.visibility = View.GONE
+ 			binding.overlay.visibility = View.GONE
++			// Patch 06: the on-screen touch buttons are useless in
++			// headless mode (DS4 is the input) and Ashton only saw
++			// "just the buttons" on the black screen — hide them so
++			// the only thing lit is the AI status button below.
++			hideHeadlessExtras()
+ 			binding.root.setBackgroundColor(Color.BLACK)
+-			window.attributes = window.attributes.apply { screenBrightness = 0.01f }
++			// Was 0.01f: at 1% brightness the button below is
++			// invisible, which defeats the point of it. 0.08f is still
++			// very dim (AMOLED black stays off) but the button can be
++			// read. No video is drawn either way — the power saving
++			// comes from not rendering the stream, not from darkness.
++			window.attributes = window.attributes.apply { screenBrightness = 0.08f }
+ 			window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++			binding.headlessAimButton.visibility = View.VISIBLE
++			binding.headlessAimButton.setOnClickListener { toggleHeadlessAim() }
++			updateHeadlessButton()
+ 		}
+ 		else
+ 		{
+@@ -185,6 +204,7 @@
+ 		viewModel.session.resume()
+ 		if(Preferences(this).headlessAimAssistEnabled)
+ 		{
++			hideHeadlessExtras()
+ 			// Never let the headless helpers close the app: if the
+ 			// service or the engine fails to start, log it and keep
+ 			// streaming + controller working with aim off.
+@@ -197,6 +217,7 @@
+ 				aimEngine?.start()
+ 			}
+ 			catch(t: Throwable) { android.util.Log.w("StreamActivity", "Aim engine failed to start, aim off: ${t.message}") }
++			updateHeadlessButton()
+ 		}
+ 	}
+ 
+@@ -228,6 +249,73 @@
+ 		}
+ 	}
+ 
++	// Patch 06: on-screen headless AI status button.
++	private fun hideHeadlessExtras()
++	{
++		// The touch-control fragments are added by the layout even
++		// though the overlay is GONE — hide their views so the black
++		// screen shows only the AI button. DS4 input does not go
++		// through these fragments (it arrives as KeyEvents / motion
++		// events on the activity), so hiding them cannot break the
++		// controller.
++		supportFragmentManager.findFragmentById(R.id.controlsFragment)?.view?.visibility = View.GONE
++		supportFragmentManager.findFragmentById(R.id.touchpadOnlyFragment)?.view?.visibility = View.GONE
++	}
++
++	private fun headlessPresetLabel(): String
++	{
++		val prefs = Preferences(this)
++		return when(prefs.headlessAimPreset)
++		{
++			"fastest" -> "Fastest \u2022 360p"
++			"balanced" -> "Balanced \u2022 540p"
++			else -> "Custom \u2022 ${prefs.headlessAimResolution.value}"
++		}
++	}
++
++	private fun updateHeadlessButton()
++	{
++		if(!Preferences(this).headlessAimAssistEnabled) return
++		val running = !aimPaused && aimEngine?.isRunning == true
++		val noModel = aimEngine?.aimAvailable == false
++		binding.headlessAimButton.text = if(running)
++			"AI Running\n${headlessPresetLabel()}" + if(noModel) "\nno model — aim off" else ""
++		else
++			"AI Paused — tap to resume\n${headlessPresetLabel()}"
++		binding.headlessAimButton.setBackgroundColor(
++			if(running) android.graphics.Color.parseColor("#2E7D32") else android.graphics.Color.parseColor("#424242"))
++	}
++
++	private fun toggleHeadlessAim()
++	{
++		// Runtime-only toggle: pauses / resumes the AI for this
++		// stream. The saved Preferences toggle is NOT flipped, so the
++		// low-res headless profile stays and the stream keeps running
++		// — no reconnect, no video coming back.
++		try
++		{
++			if(aimPaused)
++			{
++				if(aimEngine == null)
++					aimEngine = AimAssistEngine(applicationContext, viewModel.session)
++				aimEngine?.start()
++				viewModel.session.setAimEnabled(true)
++				aimPaused = false
++			}
++			else
++			{
++				aimEngine?.stop()
++				viewModel.session.setAimEnabled(false)
++				aimPaused = true
++			}
++		}
++		catch(t: Throwable)
++		{
++			android.util.Log.w("StreamActivity", "Headless aim toggle failed: ${t.message}")
++		}
++		updateHeadlessButton()
++	}
++
+ 	private fun reconnect()
+ 	{
+ 		viewModel.session.shutdown()
+diff --git a/android/app/src/main/res/layout/activity_stream.xml b/android/app/src/main/res/layout/activity_stream.xml
+--- a/android/app/src/main/res/layout/activity_stream.xml
++++ b/android/app/src/main/res/layout/activity_stream.xml
+@@ -117,4 +117,27 @@
+ 
+ </androidx.constraintlayout.widget.ConstraintLayout>
+ 
++    <!-- Headless AI status button (patch 06). Visible ONLY in headless
++         mode — normal mode never shows it (visibility is set in
++         StreamActivity.onCreate). It is the on-screen replacement for
++         the notification: the service notification uses a LOW
++         importance channel, so it shows no status-bar icon and is
++         easy to miss, and Ashton could not find it in the shade.
++         The button shows the AI state and the preset, and tapping it
++         pauses / resumes the aim assist without leaving the stream.
++         It draws no video — the screen stays black, only this button
++         is lit. -->
++    <Button
++        android:id="@+id/headlessAimButton"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_gravity="top|center_horizontal"
++        android:layout_marginTop="32dp"
++        android:visibility="gone"
++        android:textSize="16sp"
++        android:minHeight="56dp"
++        android:paddingLeft="20dp"
++        android:paddingRight="20dp"
++        android:textColor="#FFFFFF" />
++
+ </FrameLayout>
+\ No newline at end of file
