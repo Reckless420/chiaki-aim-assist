@@ -1,14 +1,14 @@
 # Build chiaki-ng Android APK on GitHub Actions (Headless AI Aim Assist)
 #
 # SEPARATE project from the frame-gen fork: clean stock chiaki-ng 1.10.1
-# + patches/01-04 from workspace/chiaki-aim-assist/. No ZeroFG, no Vulkan,
+# + patches/01-05 from workspace/chiaki-aim-assist/. No ZeroFG, no Vulkan,
 # no shader tools. Produces a debug APK Ashton can sideload and test in
 # GTA 6 story mode (headless: phone black/dim, play on TV, DS4 via phone).
 #
 # How Ashton uses it (phone-only, in his browser):
 #   1. Fork streetpea/chiaki-ng on GitHub (a SEPARATE fork from frame-gen).
 #   2. Add this file as .github/workflows/android.yml in the fork.
-#   3. Apply patches/01, 02, 03, 04 in order (or upload the patched tree).
+#   3. Apply patches/01, 02, 03, 04, 05 in order (or upload the patched tree).
 #   4. Actions tab -> "Build Android APK" -> Run workflow.
 #   5. Download the APK artifact, install on the S25+, test in GTA 6.
 #   6. Model file (yolov8n_int8.tflite) is added separately — see
@@ -45,7 +45,7 @@ jobs:
       - name: Apply aim-assist patches
         run: |
           ls patches/
-          for f in patches/01-headless-decoder.patch patches/02-aim-core-native.patch patches/03-settings-headless.patch patches/04-cmake-gradle-aim.patch; do echo "== Applying $f =="; patch -p1 < "$f"; done
+          for f in patches/01-headless-decoder.patch patches/02-aim-core-native.patch patches/03-settings-headless.patch patches/04-cmake-gradle-aim.patch patches/05-crash-fix.patch; do echo "== Applying $f =="; patch -p1 < "$f"; done
           echo "Patches applied"
           ls android/app/src/main/cpp/aim_assist.c android/app/src/main/java/com/metallic/chiaki/aimassist/AimDetector.kt
 
