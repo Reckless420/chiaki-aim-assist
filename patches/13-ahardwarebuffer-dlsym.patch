@@ -1,0 +1,380 @@
+# 13-ahardwarebuffer-dlsym.patch — build #14 compile/loading fix
+# Apply from the fork root, AFTER patches 01-12:
+#   patch -p1 < patches/13-ahardwarebuffer-dlsym.patch
+#
+# PROOF (GitHub Actions run 48734614674, build #14): step
+# 'Build debug APK' failed with exactly six API-26 availability
+# errors in video-decoder.c, at the direct calls inside patch 12's
+# availability-annotated helpers:
+#   line 60  AImage_getHardwareBuffer
+#   line 63  AHardwareBuffer_describe
+#   line 101 AImage_getHardwareBuffer
+#   line 104 AHardwareBuffer_describe
+#   line 108 AHardwareBuffer_lock
+#   line 137 AHardwareBuffer_unlock
+# Patch 12 reached those helpers only under
+# __builtin_available(android 26, *), but the build does not pass
+# -DANDROID_WEAK_API_DEFS=ON, so that annotation placement did not
+# satisfy NDK clang. Direct strong references would also be a
+# library-loading hazard on API 24/25 (minSdk is 24).
+#
+# Fix: remove every direct reference to the four API-26 functions
+# from compiled code. Declare their exact signatures as function
+# pointers and resolve them once with dlopen/dlsym, only after an
+# API-26 runtime check, caching the pointers behind pthread_once.
+# AImage_getHardwareBuffer is resolved from libmediandk.so; the
+# three AHardwareBuffer_* functions from libandroid.so, with
+# RTLD_DEFAULT as a fallback for the already-linked public
+# libraries. Every pointer is null-checked before use: capture
+# requires all four, the format diagnostic requires the first two.
+# CMake now links libdl explicitly, as the NDK requires for
+# <dlfcn.h>. The dlopen handles are kept for the process lifetime
+# so cached pointers stay valid.
+#
+# Preserved: minSdk 24, patch-11 software decoder, one-time format
+# diagnostic, accepted linear formats 0x23/0x32315659, first-frame
+# and not-linear-YUV logs, and normal/OFF mode. Unlock now runs on
+# every successful-lock path, including a successful lock that
+# returns a null address. Not yet proven green — GitHub Actions is
+# the compile proof.
+#
+--- a/android/app/CMakeLists.txt
++++ b/android/app/CMakeLists.txt
+@@ -30,7 +30,11 @@
+ find_library(ANDROID_LIB_LOG log)
+ find_library(ANDROID_LIB_MEDIANDK mediandk)
+ find_library(ANDROID_LIB_ANDROID android)
+-target_link_libraries(chiaki-jni "${ANDROID_LIB_LOG}" "${ANDROID_LIB_MEDIANDK}" "${ANDROID_LIB_ANDROID}")
++# Patch 13 resolves API-26 hardware-buffer symbols with dlopen/dlsym
++# so the library has no strong references to them at minSdk 24. The
++# NDK requires libdl to be linked explicitly for <dlfcn.h>.
++find_library(ANDROID_LIB_DL dl)
++target_link_libraries(chiaki-jni "${ANDROID_LIB_LOG}" "${ANDROID_LIB_MEDIANDK}" "${ANDROID_LIB_ANDROID}" "${ANDROID_LIB_DL}")
+ 
+ find_package (oboe REQUIRED CONFIG)
+ target_link_libraries(chiaki-jni oboe::oboe)
+\ No newline at end of file
+--- a/android/app/src/main/cpp/video-decoder.c
++++ b/android/app/src/main/cpp/video-decoder.c
+@@ -9,9 +9,14 @@
+ #include <media/NdkImage.h>
+ #include <media/NdkImageReader.h> // AImageReader_* live here, not in NdkImage.h
+ #include <android/api-level.h>
+-#include <android/hardware_buffer.h> // Patch 11: AHardwareBuffer lock fallback
++#include <android/hardware_buffer.h> // Patch 11/13: hardware-buffer types only
+ #include <android/native_window_jni.h>
++#include <android/rect.h>
+ 
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stddef.h>
++#include <stdint.h>
+ #include <string.h>
+ #include <unistd.h> // usleep, for polling AImageReader for the next image
+ #include <stdlib.h> // malloc/free
+@@ -23,118 +28,170 @@
+ 
+ static void *android_chiaki_video_decoder_output_thread_func(void *user);
+ 
+-// Patch 12: AHardwareBuffer API-level guard (build #12 compile fix).
+-// minSdk is 24, but AImage_getHardwareBuffer, AHardwareBuffer_describe,
+-// AHardwareBuffer_lock and AHardwareBuffer_unlock were all introduced
+-// in API 26. Patch 11 called them unguarded, so NDK clang rejected
+-// them at compile time ('AHardwareBuffer_lock' is unavailable:
+-// introduced in Android 26 — 6 errors, no APK), even though headless
+-// mode is already refused below API 26 at runtime
+-// (android_chiaki_video_decoder_set_headless) and Settings hides the
+-// toggle there. Runtime gating alone does not satisfy clang's
+-// availability checker; the calls themselves must be guarded.
++// Patch 13: resolve the API-26 hardware-buffer entry points with
++// dlopen/dlsym instead of referencing them directly.
+ //
+-// Fix, the standard NDK way (no minSdk raise, fallback kept): every
+-// API-26 call lives in a helper annotated
+-// availability(android, introduced=26), and the only callers are the
+-// unannotated wrappers below, which reach the helpers only inside
+-// __builtin_available(android 26, *). On API 24/25 the wrappers
+-// return false without touching any API-26 symbol (the NDK marks
+-// those references weak, so the library still loads); on API 26+
+-// (Ashton's S25+ included) behaviour and logging are exactly as
+-// patch 11. The AImage/AImageReader calls elsewhere in this file
+-// are API 24 and need no guard — they compiled in builds #8/#10.
+-#if defined(__clang__)
+-#define AIM_API26 __attribute__((availability(android, introduced=26)))
+-#else
+-#define AIM_API26
+-#endif
++// minSdk is 24. Patch 11 called the four API-26 functions directly
++// and build #12 failed with six availability errors. Patch 12 moved
++// those calls into availability-annotated helpers reached only under
++// __builtin_available(android 26, *), but verified run #14 still
++// failed at the same six call sites inside the helpers: without
++// ANDROID_WEAK_API_DEFS, that annotation placement does not make the
++// calls acceptable to NDK clang, and direct strong references would
++// also be a library-loading hazard on API 24/25.
++//
++// This patch therefore leaves no direct reference to any of the four
++// functions in compiled code. Their exact signatures are declared as
++// function-pointer types below, and the pointers are resolved once,
++// only after an API-26 runtime check. The image entry point is in
++// libmediandk; the three hardware-buffer entry points are in
++// libandroid. RTLD_DEFAULT is a fallback for the already-linked
++// public libraries if dlopen by soname fails. The dlopen handles are
++// intentionally kept for the process lifetime because the cached
++// pointers must remain valid. On API 24/25, or if any required
++// symbol is missing, the helpers return false and headless frame
++// capture simply does not use this fallback. On API 26+ behaviour
++// and logging are exactly as patch 11. The AImage/AImageReader calls
++// elsewhere in this file are API 24 and need no dynamic lookup.
++typedef media_status_t (*headless_aimage_get_hardware_buffer_fn)(
++	const AImage *image, AHardwareBuffer **buffer);
++typedef void (*headless_ahb_describe_fn)(
++	const AHardwareBuffer *buffer, AHardwareBuffer_Desc *out_desc);
++typedef int (*headless_ahb_lock_fn)(
++	AHardwareBuffer *buffer, uint64_t usage, int32_t fence,
++	const ARect *rect, void **out_virtual_address);
++typedef int (*headless_ahb_unlock_fn)(
++	AHardwareBuffer *buffer, int32_t *fence);
++
++typedef struct HeadlessAhbApi
++{
++	headless_aimage_get_hardware_buffer_fn get_hardware_buffer;
++	headless_ahb_describe_fn describe;
++	headless_ahb_lock_fn lock;
++	headless_ahb_unlock_fn unlock;
++} HeadlessAhbApi;
++
++static HeadlessAhbApi headless_ahb_api;
++static pthread_once_t headless_ahb_api_once = PTHREAD_ONCE_INIT;
++
++static bool headless_ahb_load_symbol(void *handle, const char *name,
++	void *out_function, size_t out_size)
++{
++	void *symbol = handle ? dlsym(handle, name) : NULL;
++	if(!symbol)
++		symbol = dlsym(RTLD_DEFAULT, name);
++	if(!symbol)
++		return false;
++	// Copying through void* avoids a POSIX function-pointer cast.
++	memcpy(out_function, &symbol, out_size);
++	return true;
++}
+ 
+-// API 26+: describe the image's hardware buffer for the one-time
+-// format diagnostic. Returns false (outputs untouched) when the
+-// image has no hardware buffer.
+-AIM_API26
+-static bool headless_ahb_describe_api26(AImage *image, int32_t *out_format, int32_t *out_stride)
++static void headless_ahb_resolve_api(void)
+ {
++	if(android_get_device_api_level() < 26)
++		return;
++
++	void *media_handle = dlopen("libmediandk.so", RTLD_NOW | RTLD_LOCAL);
++	void *android_handle = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++
++	headless_ahb_load_symbol(media_handle, "AImage_getHardwareBuffer",
++		&headless_ahb_api.get_hardware_buffer,
++		sizeof(headless_ahb_api.get_hardware_buffer));
++	headless_ahb_load_symbol(android_handle, "AHardwareBuffer_describe",
++		&headless_ahb_api.describe, sizeof(headless_ahb_api.describe));
++	headless_ahb_load_symbol(android_handle, "AHardwareBuffer_lock",
++		&headless_ahb_api.lock, sizeof(headless_ahb_api.lock));
++	headless_ahb_load_symbol(android_handle, "AHardwareBuffer_unlock",
++		&headless_ahb_api.unlock, sizeof(headless_ahb_api.unlock));
++}
++
++static const HeadlessAhbApi *headless_ahb_get_api(void)
++{
++	pthread_once(&headless_ahb_api_once, headless_ahb_resolve_api);
++	return &headless_ahb_api;
++}
++
++// Describe the image's hardware buffer for the one-time format
++// diagnostic. Returns false (outputs untouched) below API 26, when
++// the required symbols could not be resolved, or when the image has
++// no hardware buffer.
++static bool headless_ahb_describe(AImage *image, int32_t *out_format, int32_t *out_stride)
++{
++	const HeadlessAhbApi *api = headless_ahb_get_api();
++	if(!api->get_hardware_buffer || !api->describe)
++		return false;
++
+ 	AHardwareBuffer *hb = NULL;
+-	if(AImage_getHardwareBuffer(image, &hb) != AMEDIA_OK || !hb)
++	if(api->get_hardware_buffer(image, &hb) != AMEDIA_OK || !hb)
+ 		return false;
+ 	AHardwareBuffer_Desc desc;
+-	AHardwareBuffer_describe(hb, &desc);
++	api->describe(hb, &desc);
+ 	*out_format = (int32_t)desc.format;
+ 	*out_stride = (int32_t)desc.stride;
+ 	return true;
+ }
+ 
+-static bool headless_ahb_describe(AImage *image, int32_t *out_format, int32_t *out_stride)
+-{
+-#if defined(__clang__)
+-	if(__builtin_available(android 26, *))
+-		return headless_ahb_describe_api26(image, out_format, out_stride);
+-	return false;
+-#elif __ANDROID_API__ >= 26
+-	return headless_ahb_describe_api26(image, out_format, out_stride);
+-#else
+-	(void)image;
+-	(void)out_format;
+-	(void)out_stride;
+-	return false;
+-#endif
+-}
+-
+-// API 26+: patch-11 AHardwareBuffer lock fallback. Called when the
++// Patch-11 hardware-buffer lock fallback, reached through the
++// dynamically resolved API-26 entry points above. Called when the
+ // AImage planes are unusable (build #10: pixel stride 0). Gralloc
+-// sometimes hands out a CPU-readable linear layout through
+-// AHardwareBuffer_lock even when the AImage planes report no pixel
+-// stride. Only accept a KNOWN linear YUV format — 0x23
+-// (Y8Cb8Cr8_420) or 0x32315659 (Y8CbCr_8_SMPTE170M, NV12-style
+-// Y + interleaved CbCr). Anything else (e.g. UBWC 0x7FA30C06) is
+-// not linear and must not be read as if it were — that would feed
+-// the model garbage. The locked layout is: Y plane first,
+-// desc.stride bytes/row, height rows; then interleaved CbCr, same
+-// stride, height/2 rows. Returns true when a frame was captured.
+-AIM_API26
+-static bool headless_ahb_try_capture_api26(AndroidChiakiVideoDecoder *decoder, AImage *image)
++// sometimes hands out a CPU-readable linear layout through the lock
++// call even when the AImage planes report no pixel stride. Only
++// accept a KNOWN linear YUV format — 0x23 (Y8Cb8Cr8_420) or
++// 0x32315659 (Y8CbCr_8_SMPTE170M, NV12-style Y + interleaved CbCr).
++// Anything else (e.g. UBWC 0x7FA30C06) is not linear and must not be
++// read as if it were — that would feed the model garbage. The locked
++// layout is: Y plane first, desc.stride bytes/row, height rows; then
++// interleaved CbCr, same stride, height/2 rows. Returns true when a
++// frame was captured.
++static bool headless_ahb_try_capture(AndroidChiakiVideoDecoder *decoder, AImage *image)
+ {
++	const HeadlessAhbApi *api = headless_ahb_get_api();
++	if(!api->get_hardware_buffer || !api->describe || !api->lock || !api->unlock)
++		return false;
++
+ 	bool ahb_used = false;
+ 	AHardwareBuffer *hb = NULL;
+-	if(AImage_getHardwareBuffer(image, &hb) == AMEDIA_OK && hb)
++	if(api->get_hardware_buffer(image, &hb) == AMEDIA_OK && hb)
+ 	{
+ 		AHardwareBuffer_Desc desc;
+-		AHardwareBuffer_describe(hb, &desc);
++		api->describe(hb, &desc);
+ 		if(desc.format == 0x23 || desc.format == 0x32315659)
+ 		{
+ 			void *locked = NULL;
+-			if(AHardwareBuffer_lock(hb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &locked) == 0 && locked)
++			if(api->lock(hb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &locked) == 0)
+ 			{
+-				int32_t w = 0, h = 0;
+-				if(AImage_getWidth(image, &w) == AMEDIA_OK
+-					&& AImage_getHeight(image, &h) == AMEDIA_OK && w > 0 && h > 0)
+-				{
+-					decoder->output_width = w;
+-					decoder->output_height = h;
+-				}
+-				const uint8_t *y_locked = (const uint8_t *)locked;
+-				const uint8_t *uv_locked = y_locked + (size_t)desc.stride * (size_t)decoder->output_height;
+-				uint8_t *rgb = (uint8_t *)malloc(AIM_FRAME_BYTES);
+-				if(rgb)
++				if(locked)
+ 				{
+-					if(aim_yuv420_to_rgb640(y_locked, (int)desc.stride, uv_locked, (int)desc.stride, 2,
+-						uv_locked + 1, (int)desc.stride, 2, decoder->output_width,
+-						decoder->output_height, rgb))
++					int32_t w = 0, h = 0;
++					if(AImage_getWidth(image, &w) == AMEDIA_OK
++						&& AImage_getHeight(image, &h) == AMEDIA_OK && w > 0 && h > 0)
++					{
++						decoder->output_width = w;
++						decoder->output_height = h;
++					}
++					const uint8_t *y_locked = (const uint8_t *)locked;
++					const uint8_t *uv_locked = y_locked + (size_t)desc.stride * (size_t)decoder->output_height;
++					uint8_t *rgb = (uint8_t *)malloc(AIM_FRAME_BYTES);
++					if(rgb)
+ 					{
+-						struct timespec ts;
+-						clock_gettime(CLOCK_MONOTONIC, &ts);
+-						int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+-						aim_frame_write(&decoder->aim_frame, rgb, ++decoder->aim_frame_seq, now_ms);
+-						ahb_used = true;
+-						if(decoder->aim_frame_seq == 1)
+-							CHIAKI_LOGI(decoder->log, "Headless AI: first frame captured via AHardwareBuffer lock (format 0x%x, %dx%d)",
+-								(int)desc.format, (int)decoder->output_width, (int)decoder->output_height);
++						if(aim_yuv420_to_rgb640(y_locked, (int)desc.stride, uv_locked, (int)desc.stride, 2,
++							uv_locked + 1, (int)desc.stride, 2, decoder->output_width,
++							decoder->output_height, rgb))
++						{
++							struct timespec ts;
++							clock_gettime(CLOCK_MONOTONIC, &ts);
++							int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++							aim_frame_write(&decoder->aim_frame, rgb, ++decoder->aim_frame_seq, now_ms);
++							ahb_used = true;
++							if(decoder->aim_frame_seq == 1)
++								CHIAKI_LOGI(decoder->log, "Headless AI: first frame captured via AHardwareBuffer lock (format 0x%x, %dx%d)",
++									(int)desc.format, (int)decoder->output_width, (int)decoder->output_height);
++						}
++						free(rgb);
+ 					}
+-					free(rgb);
+ 				}
+-				AHardwareBuffer_unlock(hb, NULL);
++				api->unlock(hb, NULL);
+ 			}
+ 		}
+ 		else if(decoder->aim_frame_skipped == 0)
+@@ -146,21 +203,6 @@
+ 	return ahb_used;
+ }
+ 
+-static bool headless_ahb_try_capture(AndroidChiakiVideoDecoder *decoder, AImage *image)
+-{
+-#if defined(__clang__)
+-	if(__builtin_available(android 26, *))
+-		return headless_ahb_try_capture_api26(decoder, image);
+-	return false;
+-#elif __ANDROID_API__ >= 26
+-	return headless_ahb_try_capture_api26(decoder, image);
+-#else
+-	(void)decoder;
+-	(void)image;
+-	return false;
+-#endif
+-}
+-
+ ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec)
+ {
+ 	decoder->log = log;
+@@ -653,7 +695,8 @@
+ 								AImage_getWidth(image, &img_w);
+ 								AImage_getHeight(image, &img_h);
+ 								int32_t ahb_fmt = -1, ahb_stride = -1;
+-								// Patch 12: API-26 guarded (see
++								// Patch 13: API-26 entry points are
++								// resolved dynamically (see
+ 								// headless_ahb_describe above).
+ 								headless_ahb_describe(image, &ahb_fmt, &ahb_stride);
+ 								CHIAKI_LOGI(decoder->log, "Headless AI: frame format=0x%x %dx%d planes=%d software_decoder=%d Y len=%d row=%d pix=1 U len=%d row=%d pix=%d V len=%d row=%d pix=%d AHB format=0x%x stride=%d",
+@@ -712,11 +755,11 @@
+ 								// (build #10: pixel stride 0). Before
+ 								// giving up, try the hardware buffer
+ 								// directly — see
+-								// headless_ahb_try_capture_api26 above
++								// headless_ahb_try_capture above
+ 								// for the accepted formats and layout.
+-								// Patch 12: reached only through the
+-								// __builtin_available(android 26, *)
+-								// wrapper, so this compiles at minSdk 24.
++								// Patch 13 resolves its API-26 entry
++								// points dynamically, so this compiles
++								// and loads at minSdk 24.
+ 								bool ahb_used = headless_ahb_try_capture(decoder, image);
+ 								if(!ahb_used)
+ 								{
