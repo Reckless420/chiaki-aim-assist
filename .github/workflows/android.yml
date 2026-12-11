@@ -45,7 +45,7 @@ jobs:
       - name: Apply aim-assist patches
         run: |
           ls patches/
-          for f in patches/01-headless-decoder.patch patches/02-aim-core-native.patch patches/03-settings-headless.patch patches/04-cmake-gradle-aim.patch patches/05-crash-fix.patch patches/06-onscreen-button.patch patches/07-touchpad-fix.patch patches/08-touch-controls-toggle.patch patches/09-model-layout-fix.patch patches/10-aim-fix.patch; do echo "== Applying $f =="; patch -p1 < "$f"; done
+          for f in patches/01-headless-decoder.patch patches/02-aim-core-native.patch patches/03-settings-headless.patch patches/04-cmake-gradle-aim.patch patches/05-crash-fix.patch patches/06-onscreen-button.patch patches/07-touchpad-fix.patch patches/08-touch-controls-toggle.patch patches/09-model-layout-fix.patch patches/10-aim-fix.patch patches/11-ubwc-software-decoder.patch; do echo "== Applying $f =="; patch -p1 < "$f"; done
           echo "Patches applied"
           ls android/app/src/main/cpp/aim_assist.c android/app/src/main/java/com/metallic/chiaki/aimassist/AimDetector.kt
 
