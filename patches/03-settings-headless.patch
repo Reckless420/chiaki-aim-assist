@@ -56,7 +56,7 @@
 +	val headlessAimAssistEnabledKey get() = resources.getString(R.string.preferences_headless_aim_assist_enabled_key)
 +	var headlessAimAssistEnabled
 +		get() = sharedPreferences.getBoolean(headlessAimAssistEnabledKey, false)
-+		set(value) { setHeadlessAimAssistEnabled(value) }
++		set(value) { applyHeadlessAimAssistEnabled(value) }
 +
 +	val headlessAimPresetKey get() = resources.getString(R.string.preferences_headless_aim_preset_key)
 +	var headlessAimPreset
@@ -130,7 +130,7 @@
 +		if(headlessAimPreset == "custom") codec.codec else Codec.CODEC_H264.codec
 +	).copy(bitrate = headlessAimBitrateEffectiveKbps)
 +
-+	fun setHeadlessAimAssistEnabled(enabled: Boolean)
++	fun applyHeadlessAimAssistEnabled(enabled: Boolean)
 +	{
 +		if(enabled == headlessAimAssistEnabled)
 +			return
@@ -199,7 +199,7 @@
 +	// res + real frames only.
 +	fun disableHeadlessForFrameGen()
 +	{
-+		setHeadlessAimAssistEnabled(false)
++		applyHeadlessAimAssistEnabled(false)
 +	}
 +
  	val swapCrossMoonKey get() = resources.getString(R.string.preferences_swap_cross_moon_key)
