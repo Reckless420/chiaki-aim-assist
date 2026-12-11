@@ -1,0 +1,279 @@
+# Patch 07 — DS4 touchpad actually mapped to the PS touchpad (Ashton: "so the touch pad actully mapped to the touch pad on the game")
+#
+# Stock aim-assist did NOT have the DS4 pointer-capture fix from the
+# frame-gen project: Android exposes the DS4 touchpad as a mouse-like
+# pointer device, so swiping it moved a mouse cursor over the phone UI
+# and its taps clicked things, instead of reaching the game as PS
+# touchpad input. This ports that fix:
+# - StreamInput: captured-pointer handling (onCapturedPointerEvent)
+#   turns the touchpad's relative movement back into an absolute PS
+#   touchpad touch (1920x942); a press of the touchpad (mouse primary
+#   button) sets BUTTON_TOUCHPAD; a 150 ms stillness timeout lifts the
+#   touch, since a mouse-like device sends no finger-up event.
+# - StreamActivity: pointer capture while the stream is up. Normal mode
+#   captures on the SurfaceView (as in frame-gen); headless mode cannot
+#   — its SurfaceView is GONE and a GONE view can neither take focus
+#   nor capture the pointer — so the always-visible root layout takes
+#   capture instead. Capture is re-requested on resume / window focus /
+#   after tapping the headless AI button, and released + the touch
+#   lifted on pause / destroy. The headless AI button is made
+#   non-focusable so tapping it does not steal focus from the capture
+#   view. DS4 buttons / sticks are untouched (KeyEvents / joystick
+#   motion events), and normal video mode works exactly as before.
+# - The touch-control fragments are NOT hidden by this patch (that is
+#   patch 06 in headless mode, patch 08 in Settings for normal mode).
+#   This patch only answers Ashton's other question: no, patch 06 does
+#   NOT hide all buttons in the whole app — it hides the on-screen
+#   touch buttons only on the headless black screen; normal mode is
+#   unchanged.
+#
+# Apply after patches 01-06, from the repo root: patch -p1 < patches/07-touchpad-fix.patch
+diff --git a/android/app/src/main/java/com/metallic/chiaki/session/StreamInput.kt b/android/app/src/main/java/com/metallic/chiaki/session/StreamInput.kt
+--- a/android/app/src/main/java/com/metallic/chiaki/session/StreamInput.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/session/StreamInput.kt
+@@ -2,6 +2,8 @@
+ 
+ import android.content.Context
+ import android.hardware.*
++import android.os.Handler
++import android.os.Looper
+ import android.view.*
+ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.LifecycleObserver
+@@ -40,7 +42,91 @@
+ 		if(motionControllerState.r2State > 0U)
+ 			controllerState.r2State = motionControllerState.r2State
+ 
+-		return controllerState or touchControllerState
++		return controllerState or touchControllerState or capturedTouchpadState
++	}
++
++	// Patch 07: captured-pointer touchpad (DS4 touchpad acting as a
++	// phone mouse fix), ported from the frame-gen project. Android
++	// exposes the DS4 touchpad as a mouse-like pointer device: without
++	// this, swiping it moves a mouse cursor over the phone UI and its
++	// taps click things, instead of reaching the game as PS touchpad
++	// input. When pointer capture is active (set up in
++	// StreamActivity.setupPointerCapture) the system cursor is hidden
++	// and the touchpad's relative movement arrives in
++	// onCapturedPointerEvent instead. We turn it back into an absolute
++	// PS touchpad touch (1920x942). A short stillness timeout lifts
++	// the touch, since a mouse-like device sends no explicit
++	// finger-up event.
++	private val capturedTouchpadState = ControllerState()
++	private var capturedTouchId: UByte? = null
++	private var capturedTouchX = ControllerState.TOUCHPAD_WIDTH.toFloat() / 2f
++	private var capturedTouchY = ControllerState.TOUCHPAD_HEIGHT.toFloat() / 2f
++	private val capturedTouchHandler = Handler(Looper.getMainLooper())
++	private val capturedTouchLiftRunnable = Runnable { liftCapturedTouch() }
++
++	private fun liftCapturedTouch()
++	{
++		capturedTouchId?.let { capturedTouchpadState.stopTouch(it) }
++		capturedTouchId = null
++		capturedTouchpadState.buttons = capturedTouchpadState.buttons and ControllerState.BUTTON_TOUCHPAD.inv()
++		controllerStateUpdated()
++	}
++
++	fun clearCapturedTouchpad()
++	{
++		capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
++		liftCapturedTouch()
++	}
++
++	// Called from the capturing view's OnCapturedPointerListener (set
++	// up in StreamActivity.setupPointerCapture) while pointer capture
++	// is active. Returns true when the event was consumed as PS
++	// touchpad input (so it never reaches the UI as a mouse click).
++	fun onCapturedPointerEvent(event: MotionEvent): Boolean
++	{
++		if(event.source and InputDevice.SOURCE_MOUSE != InputDevice.SOURCE_MOUSE)
++			return false
++		when(event.actionMasked)
++		{
++			MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE ->
++			{
++				val dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
++				val dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
++				capturedTouchX = (capturedTouchX + dx).coerceIn(0f, (ControllerState.TOUCHPAD_WIDTH - 1u).toFloat())
++				capturedTouchY = (capturedTouchY + dy).coerceIn(0f, (ControllerState.TOUCHPAD_HEIGHT - 1u).toFloat())
++				val x = capturedTouchX.toUInt().toUShort()
++				val y = capturedTouchY.toUInt().toUShort()
++				if(capturedTouchId == null)
++					capturedTouchId = capturedTouchpadState.startTouch(x, y)
++				else
++					capturedTouchpadState.setTouchPos(capturedTouchId!!, x, y)
++				capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
++				capturedTouchHandler.postDelayed(capturedTouchLiftRunnable, 150)
++				controllerStateUpdated()
++				return true
++			}
++			MotionEvent.ACTION_BUTTON_PRESS ->
++			{
++				if(event.actionButton == MotionEvent.BUTTON_PRIMARY)
++				{
++					capturedTouchpadState.buttons = capturedTouchpadState.buttons or ControllerState.BUTTON_TOUCHPAD
++					controllerStateUpdated()
++					return true
++				}
++				return false
++			}
++			MotionEvent.ACTION_BUTTON_RELEASE ->
++			{
++				if(event.actionButton == MotionEvent.BUTTON_PRIMARY)
++				{
++					capturedTouchpadState.buttons = capturedTouchpadState.buttons and ControllerState.BUTTON_TOUCHPAD.inv()
++					controllerStateUpdated()
++					return true
++				}
++				return false
++			}
++			else -> return false
++		}
+ 	}
+ 
+ 	private val sensorControllerState = ControllerState() // from Motion Sensors
+diff --git a/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt b/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
+--- a/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
+@@ -72,6 +72,63 @@
+ 
+ 	private val uiVisibilityHandler = Handler(Looper.getMainLooper())
+ 
++	// Patch 07: true while the stream wants pointer capture (see below).
++	private var streamPointerCaptureWanted = false
++
++	// Patch 07: pointer capture (DS4 touchpad acting as a phone mouse
++	// fix), ported from the frame-gen project: while the stream is up,
++	// take the mouse cursor over completely. The system cursor is
++	// hidden and the touchpad is routed to the game as PS touchpad
++	// input (StreamInput.onCapturedPointerEvent) instead of moving a
++	// cursor over the UI and clicking things. Touchscreen taps still
++	// work for the overlay. Harmless with no mouse connected:
++	// requestPointerCapture just returns false.
++	// NOTE: onCapturedPointerEvent / onPointerCaptureChange are View
++	// methods, not Activity methods — an Activity cannot override
++	// them. The captured events are delivered through the capturing
++	// view's OnCapturedPointerListener instead, and capture is
++	// re-requested whenever the window or the capturing view regains
++	// focus.
++	private fun setupPointerCapture()
++	{
++		// The root layout must be focusable so it can take capture
++		// in headless mode (see pointerCaptureView).
++		binding.root.isFocusable = true
++		binding.root.isFocusableInTouchMode = true
++		binding.surfaceView.setOnCapturedPointerListener { _, event ->
++			viewModel.input.onCapturedPointerEvent(event)
++		}
++		binding.root.setOnCapturedPointerListener { _, event ->
++			viewModel.input.onCapturedPointerEvent(event)
++		}
++		binding.surfaceView.setOnFocusChangeListener { _, hasFocus ->
++			if(hasFocus)
++				requestStreamPointerCapture()
++		}
++		binding.root.setOnFocusChangeListener { _, hasFocus ->
++			if(hasFocus)
++				requestStreamPointerCapture()
++		}
++	}
++
++	// Patch 07: the view that takes pointer capture. Normal mode uses
++	// the SurfaceView (as in the frame-gen fix). Headless mode cannot
++	// — the SurfaceView is GONE and a GONE view can neither take focus
++	// nor capture the pointer — so the always-visible root layout
++	// takes it instead. The touchpad still reaches the game either
++	// way: both views feed StreamInput.onCapturedPointerEvent.
++	private fun pointerCaptureView(): View =
++		if(Preferences(this).headlessAimAssistEnabled) binding.root else binding.surfaceView
++
++	private fun requestStreamPointerCapture()
++	{
++		if(!streamPointerCaptureWanted)
++			return
++		val view = pointerCaptureView()
++		view.requestFocus()
++		view.requestPointerCapture()
++	}
++
+ 	override fun onCreate(savedInstanceState: Bundle?)
+ 	{
+ 		super.onCreate(savedInstanceState)
+@@ -91,6 +148,7 @@
+ 
+ 		binding = ActivityStreamBinding.inflate(layoutInflater)
+ 		setContentView(binding.root)
++		setupPointerCapture()
+ 
+ 		WindowCompat.setDecorFitsSystemWindows(window, false)
+ 		insetsController = WindowCompat.getInsetsController(window, window.decorView)
+@@ -202,6 +260,8 @@
+ 		super.onResume()
+ 		hideSystemUI()
+ 		viewModel.session.resume()
++		streamPointerCaptureWanted = true
++		requestStreamPointerCapture()
+ 		if(Preferences(this).headlessAimAssistEnabled)
+ 		{
+ 			hideHeadlessExtras()
+@@ -224,6 +284,15 @@
+ 	override fun onPause()
+ 	{
+ 		super.onPause()
++		// Patch 07: release pointer capture and lift any captured
++		// touchpad touch when the activity pauses, so a touch the
++		// user was holding on the DS4 touchpad cannot stick in the
++		// game. The session itself is still NOT paused in headless
++		// mode (see below) — only the capture is released.
++		streamPointerCaptureWanted = false
++		binding.surfaceView.releasePointerCapture()
++		binding.root.releasePointerCapture()
++		viewModel.input.clearCapturedTouchpad()
+ 		// Headless AI: do NOT pause the session and do NOT stop the
+ 		// engine. The screen is dark on purpose and the DS4 + AI must
+ 		// keep running. (v1 stopped the engine here — but stop() closes
+@@ -239,6 +308,10 @@
+ 	override fun onDestroy()
+ 	{
+ 		super.onDestroy()
++		streamPointerCaptureWanted = false
++		binding.surfaceView.releasePointerCapture()
++		binding.root.releasePointerCapture()
++		viewModel.input.clearCapturedTouchpad()
+ 		controlsJob?.cancel()
+ 		aimEngine?.stop()
+ 		aimEngine = null
+@@ -314,6 +387,10 @@
+ 			android.util.Log.w("StreamActivity", "Headless aim toggle failed: ${t.message}")
+ 		}
+ 		updateHeadlessButton()
++		// Patch 07: tapping the button can move focus away from the
++		// view holding pointer capture — re-request it so the DS4
++		// touchpad keeps reaching the game after a tap.
++		requestStreamPointerCapture()
+ 	}
+ 
+ 	private fun reconnect()
+@@ -357,7 +434,10 @@
+ 	{
+ 		super.onWindowFocusChanged(hasFocus)
+ 		if(hasFocus)
++		{
+ 			hideSystemUI()
++			requestStreamPointerCapture()
++		}
+ 	}
+ 
+ 	private fun hideSystemUI()
+diff --git a/android/app/src/main/res/layout/activity_stream.xml b/android/app/src/main/res/layout/activity_stream.xml
+--- a/android/app/src/main/res/layout/activity_stream.xml
++++ b/android/app/src/main/res/layout/activity_stream.xml
+@@ -134,6 +134,7 @@
+         android:layout_gravity="top|center_horizontal"
+         android:layout_marginTop="32dp"
+         android:visibility="gone"
++        android:focusable="false"
+         android:textSize="16sp"
+         android:minHeight="56dp"
+         android:paddingLeft="20dp"
