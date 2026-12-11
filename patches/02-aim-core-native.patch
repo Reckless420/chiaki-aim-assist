@@ -1,0 +1,419 @@
+# 02-aim-core-native.patch — Native aim core + JNI hook (stock chiaki-ng 1.10.1)
+# Applies to: the same clean fork, after patch 01.
+# Apply from the fork root:  patch -p1 < patches/02-aim-core-native.patch
+# What it does: aim_assist.{h,c} — gentle stick magnetism (capped,
+# smoothed, scaled down when the user pushes hard, L2-gated, stale /
+# low-confidence targets ignored). Hooked into sessionSetControllerState
+# in chiaki-jni.c — the single choke point before the state is sent to
+# the PS5, so every input source (DS4, touch) is covered. Plus JNI
+# sessionSetHeadlessAimAssist / sessionSetAimTarget / sessionGetAimFrame
+# for the Kotlin detector/engine. Off by default: apply() is a no-op
+# pass-through when aim is off, not aiming, or targetless.
+# Status: written code, NOT compiled in the full app, NOT run. The aim
+# core itself compiles + passes 20/20 host tests (see README § Tests).
+
+--- a/android/app/src/main/cpp/chiaki-jni.c
++++ b/android/app/src/main/cpp/chiaki-jni.c
+@@ -11,11 +11,15 @@
+ #include <chiaki/regist.h>
+ 
+ #include <string.h>
++#include <stdlib.h>
++#include <time.h>
+ #include <linux/in.h>
+ #include <linux/in6.h>
+ #include <arpa/inet.h>
+ 
+ #include "video-decoder.h"
++#include "aim_assist.h"
++#include "aim_frame.h"
+ #include "audio-decoder.h"
+ #include "audio-output.h"
+ #include "log.h"
+@@ -157,6 +161,7 @@
+ 	jfieldID java_controller_touch_id;
+ 
+ 	AndroidChiakiVideoDecoder video_decoder;
++	AimAssist aim_assist; // headless AI aim state (separate module, patch 02)
+ 	AndroidChiakiAudioDecoder audio_decoder;
+ 	void *audio_output;
+ } AndroidChiakiSession;
+@@ -206,6 +211,14 @@
+ 	(*global_vm)->DetachCurrentThread(global_vm);
+ }
+ 
++// CLOCK_MONOTONIC ms, shared by the aim target + controller paths.
++static int64_t aim_now_ms(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
+ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject result, jobject connect_info_obj, jstring log_file_str, jboolean log_verbose, jobject java_session)
+ {
+ 	AndroidChiakiSession *session = NULL;
+@@ -289,10 +302,13 @@
+ 		goto beach;
+ 	}
+ 
++	aim_assist_init(&session->aim_assist);
++
+ 	err = android_chiaki_audio_decoder_init(&session->audio_decoder, log);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+ 		android_chiaki_video_decoder_fini(&session->video_decoder);
++		aim_assist_fini(&session->aim_assist);
+ 		free(session);
+ 		session = NULL;
+ 		goto beach;
+@@ -309,6 +325,7 @@
+ 		android_chiaki_video_decoder_fini(&session->video_decoder);
+ 		android_chiaki_audio_decoder_fini(&session->audio_decoder);
+ 		android_chiaki_audio_output_free(session->audio_output);
++		aim_assist_fini(&session->aim_assist);
+ 		free(session);
+ 		session = NULL;
+ 		goto beach;
+@@ -378,6 +395,7 @@
+ 	E->DeleteGlobalRef(env, session->java_session);
+ 	E->DeleteGlobalRef(env, session->java_session_class);
+ 	CHIAKI_LOGI(session->log, "JNI Session has quit");
++	aim_assist_fini(&session->aim_assist);
+ 	android_chiaki_file_log_fini(session->log);
+ 	free(session->log);
+ 	free(session);
+@@ -410,6 +428,44 @@
+ 	android_chiaki_video_decoder_set_surface(&session->video_decoder, env, surface);
+ }
+ 
++// Headless AI: enable/disable + strength. Called by StreamSession
++// before start(), so the decoder reads the flag when the codec is
++// created. Strength is 0..1 (Settings stores 0..100).
++JNIEXPORT void JNICALL JNI_FCN(sessionSetHeadlessAimAssist)(JNIEnv *env, jobject obj, jlong ptr, jboolean enabled, jfloat strength)
++{
++	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
++	android_chiaki_video_decoder_set_headless(&session->video_decoder, enabled);
++	aim_assist_set_enabled(&session->aim_assist, enabled);
++	aim_assist_set_strength(&session->aim_assist, strength);
++}
++
++// Headless AI: the Kotlin detector hands over its picked target
++// (chest point, normalised 0..1). Called from AimAssistEngine.
++JNIEXPORT void JNICALL JNI_FCN(sessionSetAimTarget)(JNIEnv *env, jobject obj, jlong ptr, jfloat x, jfloat y, jfloat confidence, jlong seq)
++{
++	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
++	aim_assist_set_target(&session->aim_assist, x, y, confidence, (uint64_t)seq, aim_now_ms());
++}
++
++// Headless AI: copy the latest downscaled frame (640x360 RGB888) into
++// the caller's byte array. Returns the frame sequence, or -1 when no
++// frame has arrived yet. Called by AimAssistEngine at ~15 Hz.
++JNIEXPORT jlong JNICALL JNI_FCN(sessionGetAimFrame)(JNIEnv *env, jobject obj, jlong ptr, jbyteArray rgb_out)
++{
++	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
++	if(E->GetArrayLength(env, rgb_out) < AIM_FRAME_BYTES)
++		return -1;
++	uint8_t *rgb = (uint8_t *)malloc(AIM_FRAME_BYTES);
++	if(!rgb)
++		return -1;
++	uint64_t seq = 0;
++	bool ok = aim_frame_read(&session->video_decoder.aim_frame, rgb, &seq, NULL);
++	if(ok)
++		E->SetByteArrayRegion(env, rgb_out, 0, AIM_FRAME_BYTES, (const jbyte *)rgb);
++	free(rgb);
++	return ok ? (jlong)seq : -1;
++}
++
+ JNIEXPORT void JNICALL JNI_FCN(sessionSetControllerState)(JNIEnv *env, jobject obj, jlong ptr, jobject controller_state_java)
+ {
+ 	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
+@@ -450,6 +506,20 @@
+ 	controller_state.orient_y = E->GetFloatField(env, controller_state_java, session->java_controller_state_orient_y);
+ 	controller_state.orient_z = E->GetFloatField(env, controller_state_java, session->java_controller_state_orient_z);
+ 	controller_state.orient_w = E->GetFloatField(env, controller_state_java, session->java_controller_state_orient_w);
++	// Headless AI aim assist: the ONLY place the stick is corrected.
++	// Every input source (DS4 via StreamInput, touch controls) funnels
++	// through here, so one hook covers them all. Gentle magnetism only
++	// — see aim_assist.c. When aim is off / not aiming / no target,
++	// apply() leaves the state untouched.
++	{
++		int16_t out_x = controller_state.right_x, out_y = controller_state.right_y;
++		if(aim_assist_apply(&session->aim_assist, controller_state.right_x, controller_state.right_y,
++			controller_state.l2_state, aim_now_ms(), &out_x, &out_y))
++		{
++			controller_state.right_x = out_x;
++			controller_state.right_y = out_y;
++		}
++	}
+ 	chiaki_session_set_controller_state(&session->session, &controller_state);
+ }
+ 
+
+--- a/android/app/src/main/cpp/aim_assist.h
++++ b/android/app/src/main/cpp/aim_assist.h
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++//
++// aim_assist.h — Headless AI aim assist: gentle stick magnetism.
++//
++// SEPARATE PROJECT: chiaki-aim-assist, based on CLEAN STOCK chiaki-ng
++// 1.10.1. This file is shared, dependency-free C99: it does NOT include
++// any chiaki header, any Android header, or any ML library, so it can
++// be unit-tested on a plain Linux host (see src/test/aim_assist_test.c)
++// and reused unchanged in a later merge with the frame-gen fork.
++//
++// What it does, in one sentence: given the user's right stick and the
++// latest AI target (a chest point in normalised screen coordinates),
++// it returns a right stick that is pulled gently toward the target.
++//
++// What it deliberately does NOT do:
++//   - No hard snap. The correction is capped, smoothed over several
++//     controller updates, and scaled down when the user is already
++//     pushing the stick hard. A snap would miss on a streamed picture
++//     (see README § Latency) and feel terrible.
++//   - No correction unless the user is aiming (L2 held past threshold).
++//   - No correction with no target, a low-confidence target, or a stale
++//     target (>150 ms old: the picture it came from is already history).
++//   - It never touches buttons, triggers, the left stick, or the
++//     touchpad. Only right_x / right_y.
++//
++// Threading: the detector thread calls aim_assist_set_target(); the
++// controller thread (sessionSetControllerState) calls
++// aim_assist_apply(). Both take the internal mutex, so either side is
++// safe. Keep the critical section tiny — no I/O, no allocation.
++
++#ifndef CHIAKI_AIM_ASSIST_H
++#define CHIAKI_AIM_ASSIST_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <pthread.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// L2 (aim) must be at least this far pressed (0-255) before any
++// correction is applied. DS4 L2 is analogue; a light accidental touch
++// should not start pulling the aim.
++#define AIM_ASSIST_L2_THRESHOLD 64
++// A target older than this is stale: the enemy has moved on.
++#define AIM_ASSIST_TARGET_STALE_MS 150
++// Minimum confidence (0-1) a detection needs before it may move the stick.
++#define AIM_ASSIST_MIN_CONFIDENCE 0.35f
++// Error smaller than this (normalised screen units) counts as "on
++// target": no correction, so the stick does not jitter on a locked aim.
++#define AIM_ASSIST_DEADZONE 0.015f
++// Full-scale stick value (int16).
++#define AIM_ASSIST_STICK_MAX 32767
++
++typedef struct AimAssist
++{
++	bool enabled;
++	// 0.0 = no pull, 1.0 = strongest pull. Default 0.5.
++	// Exposed in Settings as "Aim assist strength".
++	float strength;
++	// Latest target, normalised screen coords (0-1, origin top-left).
++	// x/y here are already the CHEST point, picked by the detector.
++	float target_x;
++	float target_y;
++	float target_confidence;
++	uint64_t target_seq;
++	int64_t target_time_ms; // CLOCK_MONOTONIC ms when the target arrived
++	bool has_target;
++	// Smoothed correction currently being applied, in stick units.
++	// Kept between calls so the pull ramps in instead of jumping.
++	float smooth_x;
++	float smooth_y;
++	// The detector and controller threads share this struct; the mutex
++	// guards target_* and smooth_* (pthread is in the NDK libc; no
++	// chiaki dependency, so this file stays host-testable).
++	pthread_mutex_t mutex;
++} AimAssist;
++
++void aim_assist_init(AimAssist *assist);
++void aim_assist_fini(AimAssist *assist);
++void aim_assist_set_enabled(AimAssist *assist, bool enabled);
++void aim_assist_set_strength(AimAssist *assist, float strength); // clamped 0..1
++// Called by the detector (Kotlin TFLite path) when a new target is picked.
++// x/y are normalised 0..1. seq strictly increases per frame.
++void aim_assist_set_target(AimAssist *assist, float x, float y, float confidence, uint64_t seq, int64_t now_ms);
++// The choke point. Call AFTER reading the user's stick, BEFORE sending
++// the state to the PS5. Returns false when nothing was changed.
++bool aim_assist_apply(AimAssist *assist, int16_t in_x, int16_t in_y, uint8_t l2_state,
++	int64_t now_ms, int16_t *out_x, int16_t *out_y);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+
+--- a/android/app/src/main/cpp/aim_assist.c
++++ b/android/app/src/main/cpp/aim_assist.c
+@@ -0,0 +1,164 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++//
++// aim_assist.c — gentle stick magnetism. See aim_assist.h for the contract.
++//
++// The maths, in plain words:
++//   error = target - screen centre, in normalised units (-0.5..0.5).
++//   desired correction (stick units) = clamp(error * GAIN, -1, 1)
++//                                      * strength * STICK_MAX * AUTHORITY.
++//   GAIN 2.0 means a target a quarter-screen off-centre asks for half
++//   stick at full strength; AUTHORITY 0.6 means the AI can never command
++//   more than 60% stick on its own — the user always outranks it.
++//   The correction is then smoothed (exponential ramp, alpha 0.25 per
++//   controller update) and scaled down by how hard the user is already
++//   pushing the stick: at full user stick the assist is ~0, so it never
++//   fights the player. Output is user + smoothed, clamped to int16.
++//
++// Numbers are deliberately conservative. If Ashton wants it stronger,
++// turn up Settings -> Aim assist strength (0..1); do NOT raise
++// AUTHORITY or GAIN here without re-testing on moving enemies first —
++// a stronger pull on a 100 ms-old picture overshoots.
++
++#include "aim_assist.h"
++
++#include <math.h>
++#include <string.h>
++
++#define AIM_GAIN 2.0f
++#define AIM_AUTHORITY 0.6f
++#define AIM_SMOOTH_ALPHA 0.25f
++
++static float clampf(float v, float lo, float hi)
++{
++	return v < lo ? lo : (v > hi ? hi : v);
++}
++
++void aim_assist_init(AimAssist *assist)
++{
++	memset(assist, 0, sizeof(*assist));
++	assist->strength = 0.5f;
++	pthread_mutex_init(&assist->mutex, NULL);
++}
++
++void aim_assist_fini(AimAssist *assist)
++{
++	pthread_mutex_destroy(&assist->mutex);
++}
++
++void aim_assist_set_enabled(AimAssist *assist, bool enabled)
++{
++	pthread_mutex_lock(&assist->mutex);
++	assist->enabled = enabled;
++	if(!enabled)
++	{
++		assist->has_target = false;
++		assist->smooth_x = 0.0f;
++		assist->smooth_y = 0.0f;
++	}
++	pthread_mutex_unlock(&assist->mutex);
++}
++
++void aim_assist_set_strength(AimAssist *assist, float strength)
++{
++	pthread_mutex_lock(&assist->mutex);
++	assist->strength = clampf(strength, 0.0f, 1.0f);
++	if(assist->strength <= 0.0f)
++	{
++		// Strength 0 is "assist off": clear any pull already in flight
++		// instead of letting it decay over the next dozen updates.
++		assist->smooth_x = 0.0f;
++		assist->smooth_y = 0.0f;
++	}
++	pthread_mutex_unlock(&assist->mutex);
++}
++
++void aim_assist_set_target(AimAssist *assist, float x, float y, float confidence, uint64_t seq, int64_t now_ms)
++{
++	pthread_mutex_lock(&assist->mutex);
++	// Ignore out-of-order deliveries (a slow detector thread must never
++	// overwrite a newer target with an older one).
++	if(!assist->has_target || seq >= assist->target_seq)
++	{
++		assist->target_x = clampf(x, 0.0f, 1.0f);
++		assist->target_y = clampf(y, 0.0f, 1.0f);
++		assist->target_confidence = confidence;
++		assist->target_seq = seq;
++		assist->target_time_ms = now_ms;
++		assist->has_target = true;
++	}
++	pthread_mutex_unlock(&assist->mutex);
++}
++
++bool aim_assist_apply(AimAssist *assist, int16_t in_x, int16_t in_y, uint8_t l2_state,
++	int64_t now_ms, int16_t *out_x, int16_t *out_y)
++{
++	*out_x = in_x;
++	*out_y = in_y;
++
++	pthread_mutex_lock(&assist->mutex);
++
++	// Gate 1: off, or not aiming — pass the user's stick through untouched.
++	if(!assist->enabled || l2_state < AIM_ASSIST_L2_THRESHOLD)
++	{
++		assist->smooth_x = 0.0f;
++		assist->smooth_y = 0.0f;
++		pthread_mutex_unlock(&assist->mutex);
++		return false;
++	}
++
++	// Gate 2: no target, weak target, or stale target — decay whatever
++	// pull was in flight and pass the stick through.
++	bool usable = assist->has_target
++		&& assist->target_confidence >= AIM_ASSIST_MIN_CONFIDENCE
++		&& (now_ms - assist->target_time_ms) <= AIM_ASSIST_TARGET_STALE_MS;
++	if(!usable)
++	{
++		assist->smooth_x *= 0.7f;
++		assist->smooth_y *= 0.7f;
++		if(fabsf(assist->smooth_x) < 1.0f && fabsf(assist->smooth_y) < 1.0f)
++		{
++			assist->smooth_x = 0.0f;
++			assist->smooth_y = 0.0f;
++		}
++		bool changed = assist->smooth_x != 0.0f || assist->smooth_y != 0.0f;
++		float sx = assist->smooth_x, sy = assist->smooth_y;
++		pthread_mutex_unlock(&assist->mutex);
++		if(!changed)
++			return false;
++		*out_x = (int16_t)clampf((float)in_x + sx, -32768.0f, 32767.0f);
++		*out_y = (int16_t)clampf((float)in_y + sy, -32768.0f, 32767.0f);
++		return true;
++	}
++
++	// Error from screen centre. Positive x = target is to the right,
++	// so the stick must push right (positive). Positive y = target is
++	// below centre; Chiaki's right_y is positive downwards (same
++	// convention as the DS4 right stick via StreamInput), so the sign
++	// is used as-is. If phone testing shows the aim pulling the wrong
++	// way vertically, flip the sign of desired_y ONLY — never x.
++	float err_x = assist->target_x - 0.5f;
++	float err_y = assist->target_y - 0.5f;
++	float desired_x = 0.0f, desired_y = 0.0f;
++	if(fabsf(err_x) >= AIM_ASSIST_DEADZONE)
++		desired_x = clampf(err_x * AIM_GAIN, -1.0f, 1.0f) * assist->strength * AIM_AUTHORITY * (float)AIM_ASSIST_STICK_MAX;
++	if(fabsf(err_y) >= AIM_ASSIST_DEADZONE)
++		desired_y = clampf(err_y * AIM_GAIN, -1.0f, 1.0f) * assist->strength * AIM_AUTHORITY * (float)AIM_ASSIST_STICK_MAX;
++
++	// Smooth ramp toward the desired correction.
++	assist->smooth_x += (desired_x - assist->smooth_x) * AIM_SMOOTH_ALPHA;
++	assist->smooth_y += (desired_y - assist->smooth_y) * AIM_SMOOTH_ALPHA;
++
++	// Scale down by the user's own stick: at full user deflection the
++	// assist contributes ~nothing, so it never fights the player.
++	float user_mag = sqrtf((float)in_x * (float)in_x + (float)in_y * (float)in_y) / (float)AIM_ASSIST_STICK_MAX;
++	float user_scale = clampf(1.0f - user_mag, 0.0f, 1.0f);
++	float sx = assist->smooth_x * user_scale;
++	float sy = assist->smooth_y * user_scale;
++	pthread_mutex_unlock(&assist->mutex);
++
++	if(fabsf(sx) < 1.0f && fabsf(sy) < 1.0f)
++		return false;
++	*out_x = (int16_t)clampf((float)in_x + sx, -32768.0f, 32767.0f);
++	*out_y = (int16_t)clampf((float)in_y + sy, -32768.0f, 32767.0f);
++	return true;
++}
