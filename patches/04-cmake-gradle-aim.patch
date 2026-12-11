@@ -1,0 +1,73 @@
+# 04-cmake-gradle-aim.patch — Build wiring (stock chiaki-ng 1.10.1)
+# Applies to: the same clean fork, after patches 01-03.
+# Apply from the fork root:  patch -p1 < patches/04-cmake-gradle-aim.patch
+# What it does:
+#   - android/app/CMakeLists.txt: option CHIAKI_AIM_ASSIST (default ON),
+#     adds aim_assist.c + aim_frame.c to chiaki-jni. OFF builds stock.
+#   - android/app/build.gradle + gradle/libs.versions.toml: TensorFlow
+#     Lite 2.14.0 for the Kotlin detector. The MODEL FILE is not in the
+#     repo (see model/README.md) — without it the build still succeeds
+#     and the detector falls back to the stub (no aim, stream unaffected).
+# Status: written, NOT run. First real build is GitHub Actions.
+
+--- a/android/app/CMakeLists.txt
++++ b/android/app/CMakeLists.txt
+@@ -3,12 +3,23 @@
+ 
+ set(CMAKE_CXX_STANDARD 14)
+ 
++# --- Headless AI Aim Assist (chiaki-aim-assist, separate from frame-gen) ---
++# Option CHIAKI_AIM_ASSIST (default ON in this fork): builds the native
++# aim core (aim_assist.c) and the frame handoff (aim_frame.c). OFF
++# builds stock chiaki-ng from this fork. The detector itself lives in
++# Kotlin (TFLite, see AimDetector.kt) — no native ML library is needed.
++option(CHIAKI_AIM_ASSIST "Build with headless AI aim assist" ON)
++
+ add_library(chiaki-jni SHARED
+         src/main/cpp/chiaki-jni.c
+         src/main/cpp/log.h
+         src/main/cpp/log.c
+         src/main/cpp/video-decoder.h
+         src/main/cpp/video-decoder.c
++        src/main/cpp/aim_assist.h
++        src/main/cpp/aim_assist.c
++        src/main/cpp/aim_frame.h
++        src/main/cpp/aim_frame.c
+         src/main/cpp/audio-decoder.h
+         src/main/cpp/audio-decoder.c
+         src/main/cpp/audio-output.h
+
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -132,5 +132,12 @@
+ 
+     implementation libs.oboe
+ 
++    // Headless AI detector: TensorFlow Lite (CPU, 4 threads). The model
++    // file itself (yolov8n_int8.tflite, ~3 MB) is NOT in the repo — see
++    // model/README.md for how to export it. Without the model the app
++    // still builds and runs; the detector falls back to a stub that
++    // never aims (fail-open), and the log says the model is missing.
++    implementation libs.tensorflow.lite
++
+     testImplementation 'junit:junit:4.13.2'
+ }
+
+--- a/android/gradle/libs.versions.toml
++++ b/android/gradle/libs.versions.toml
+@@ -15,6 +15,7 @@
+ preference = "1.2.1"
+ material = "1.12.0"
+ oboe = "1.10.0"
++tensorflow-lite = "2.14.0"
+ 
+ [libraries]
+ activity-ktx = { module = "androidx.activity:activity-ktx", version.ref = "activity" }
+@@ -38,6 +39,7 @@
+ moshi-kotlin-codegen = { module = "com.squareup.moshi:moshi-kotlin-codegen", version.ref = "moshi" }
+ 
+ oboe = { module = "com.google.oboe:oboe", version.ref = "oboe" }
++tensorflow-lite = { module = "org.tensorflow:tensorflow-lite", version.ref = "tensorflow-lite" }
+ 
+ [plugins]
+ android-application = { id = "com.android.application", version.ref = "agp" }
