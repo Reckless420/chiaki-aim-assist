@@ -1,0 +1,317 @@
+# 11-ubwc-software-decoder.patch — Frames: 0 again in build #10, stride 0 not stride 2
+# Apply from the fork root:  patch -p1 < patches/11-ubwc-software-decoder.patch
+#
+# PROOF (Ashton's session log 2026-12-10 23:51, build #10): the HUD
+# and screenshot say 'AI RUNNING CUSTOM 540P, Frames: 0 — NO FRAMES
+# FROM DECODER', and the log shows, from the first frame on:
+#   [E] Headless AI: unusable frame planes (planes_ok=1, chroma
+#       pixel stride u=0 v=0); up to 4200 frames skipped
+# Decoder mime was video/hevc, 960x540 (he said he is using H265).
+# Settings screenshots after that: Headless ON, Custom preset 540p,
+# aim strength 100, stream FPS 60 (set on purpose — he does NOT want
+# auto 30; this patch does not touch FPS or the auto-switch),
+# bitrate 5000, Codec row shows H264 while the log session was HEVC,
+# so a clean H264 reconnect test is NOT yet proven from the log.
+#
+# What stride 0 means: patch 10 guessed the S25+ would give NV12
+# chroma at pixel stride 2, like the Android docs say. It does not.
+# Pixel stride 0 is not a linear YUV layout at all — it is the
+# Qualcomm vendor-private (UBWC) tiled/compressed gralloc format
+# (AHardwareBuffer format 0x7FA30C06), the same class of problem as
+# the frame-gen black screen on this phone. There is no CPU-readable
+# pixel stride to accept; accepting stride 0 as stride 1 would feed
+# the model compressed garbage. planes_ok=1 means every AImage plane
+# getter succeeded — the image has 3 planes, they are just not linear.
+#
+# This patch:
+#  (1) Prefer a SOFTWARE decoder in headless mode (c2.android.* then
+#      OMX.google.*, HEVC and AVC names), falling back to the
+#      hardware decoder if none exists. Software decoders output
+#      linear YUV420Flexible (pixel stride 1, CPU-readable). Headless
+#      mode is AI-only — no video is shown, the TV picture is direct
+#      from the PS5 — so CPU decode cost costs AI frames, never
+#      visible stutter. This is the highest-probability fix.
+#  (2) Ask for COLOR_FormatYUV420Flexible (0x7F420888) in the
+#      MediaFormat before configure. Hardware decoders may ignore
+#      it on a gralloc surface; it is free to ask.
+#  (3) Log the REAL frame format once (AImage format, size, per-plane
+#      len/row/pixel, AHardwareBuffer format/stride, whether a
+#      software decoder was used) so the next test proves the layout
+#      instead of guessing again. AHB format 0x23 = linear YUV420,
+#      0x7FA30C06 = UBWC, 0x36 = P010.
+#  (4) AHardwareBuffer lock fallback when AImage planes are unusable:
+#      only accept a KNOWN linear YUV format (0x23 / 0x32315659);
+#      anything else is logged and skipped, never read as linear.
+# FPS: untouched. Ashton's manual 60fps in Custom stays respected;
+# 60fps gives the detector more frames, it cannot cause Frames: 0.
+# Status: code written, native tests pass, NOT compiled in the full
+# app, NOT run on a phone. The GitHub build is the real test.
+#
+--- a/android/app/src/main/cpp/video-decoder.c
++++ b/android/app/src/main/cpp/video-decoder.c
+@@ -9,6 +9,7 @@
+ #include <media/NdkImage.h>
+ #include <media/NdkImageReader.h> // AImageReader_* live here, not in NdkImage.h
+ #include <android/api-level.h>
++#include <android/hardware_buffer.h> // Patch 11: AHardwareBuffer lock fallback
+ #include <android/native_window_jni.h>
+ 
+ #include <string.h>
+@@ -37,6 +38,8 @@
+ 	decoder->aim_frame_seq = 0;
+ 	decoder->aim_frame_counter = 0;
+ 	decoder->aim_frame_skipped = 0;
++	decoder->headless_frame_format_logged = false;
++	decoder->headless_used_software_decoder = false;
+ 	decoder->consecutive_image_failures = 0;
+ 	decoder->output_width = target_width;
+ 	decoder->output_height = target_height;
+@@ -80,6 +83,50 @@
+ 	chiaki_mutex_unlock(&decoder->codec_mutex);
+ }
+ 
++// Patch 11: create the headless decoder. Prefer a SOFTWARE decoder
++// in headless mode, fall back to the hardware decoder.
++// Why: build #10 proved the S25+ hardware HEVC decoder delivers
++// frames the CPU cannot read at all — chroma pixel stride 0,
++// planes_ok=1, 4200 frames skipped, Frames: 0 on screen. That is the
++// Qualcomm vendor-private (UBWC) layout: the gralloc buffer is tiled
++// + compressed, so there is no linear pixel stride to read. A software
++// decoder (c2.android.* / OMX.google.*) outputs plain linear
++// YUV420Flexible instead — pixel stride 1, CPU-readable — which is
++// exactly what the aim downscaler needs. Cost: CPU decode of
++// 960x540/30fps on an S25+; the AI only stores every other frame
++// (15/s) and the TV picture does not come from this stream at all,
++// so a slower decode costs AI frames, never visible stutter.
++// If no software decoder exists on the device, this falls back to
++// the hardware decoder exactly as before (and the first-frame
++// diagnostics below will say so in the session log).
++static AMediaCodec *create_headless_codec(const char *mime, bool is_hevc, ChiakiLog *log, bool *used_software)
++{
++	*used_software = false;
++	const char *software_names[2];
++	if(is_hevc)
++	{
++		software_names[0] = "c2.android.hevc.decoder";
++		software_names[1] = "OMX.google.hevc.decoder";
++	}
++	else
++	{
++		software_names[0] = "c2.android.avc.decoder";
++		software_names[1] = "OMX.google.avc.decoder";
++	}
++	for(int i = 0; i < 2; i++)
++	{
++		AMediaCodec *codec = AMediaCodec_createCodecByName(software_names[i]);
++		if(codec)
++		{
++			CHIAKI_LOGI(log, "Headless AI: using software decoder %s for headless AI (linear CPU-readable frames)", software_names[i]);
++			*used_software = true;
++			return codec;
++		}
++	}
++	CHIAKI_LOGI(log, "Headless AI: no software decoder for %s on this device, using hardware decoder", mime);
++	return AMediaCodec_createDecoderByType(mime);
++}
++
+ // Start the headless codec. Caller MUST hold codec_mutex. Returns
+ // false when the codec is already running (nothing to do) — true
+ // when a new codec was started, or when startup failed (the failure
+@@ -114,7 +161,8 @@
+ 	const char *mime = chiaki_codec_is_h265(decoder->target_codec) ? "video/hevc" : "video/avc";
+ 	CHIAKI_LOGI(decoder->log, "Headless AI: initialising decoder with mime %s, %dx%d, no display surface",
+ 		mime, (int)decoder->target_width, (int)decoder->target_height);
+-	decoder->codec = AMediaCodec_createDecoderByType(mime);
++	decoder->codec = create_headless_codec(mime, chiaki_codec_is_h265(decoder->target_codec),
++		decoder->log, &decoder->headless_used_software_decoder);
+ 	if(!decoder->codec)
+ 	{
+ 		CHIAKI_LOGE(decoder->log, "Headless AI: failed to create AMediaCodec for mime %s", mime);
+@@ -127,6 +175,12 @@
+ 	AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
+ 	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
+ 	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
++	// Patch 11: ask for a linear flexible YUV output format
++	// (COLOR_FormatYUV420Flexible, 0x7F420888) instead of letting
++	// the decoder pick its vendor format. Hardware decoders may
++	// ignore this when the output is a gralloc surface, but it is
++	// free to ask, and the software decoder honours it.
++	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, 0x7F420888);
+ 	media_status_t r = AMediaCodec_configure(decoder->codec, format, reader_window, NULL, 0);
+ 	AMediaFormat_delete(format);
+ 	if(r != AMEDIA_OK)
+@@ -438,6 +492,45 @@
+ 								&& AImage_getPlaneRowStride(image, 2, &v_stride) == AMEDIA_OK
+ 								&& AImage_getPlanePixelStride(image, 1, &u_pix) == AMEDIA_OK
+ 								&& AImage_getPlanePixelStride(image, 2, &v_pix) == AMEDIA_OK;
++							// Patch 11: log the REAL frame format once.
++							// Patch 10 guessed stride 2 from the docs
++							// and was wrong — the S25+ HEVC decoder
++							// actually gives chroma pixel stride 0
++							// (build #10 log: planes_ok=1, u=0 v=0,
++							// 4200 frames skipped). A pixel stride of
++							// 0 means the buffer is not linear YUV at
++							// all: it is the Qualcomm vendor-private
++							// (UBWC, AHardwareBuffer format
++							// 0x7FA30C06) tiled/compressed layout, which
++							// has no CPU-readable pixel stride. This
++							// log line proves which layout it is on
++							// the next test instead of guessing again:
++							// AHB format 0x23 = linear YUV420,
++							// 0x7FA30C06 = UBWC, 0x36 = P010.
++							if(!decoder->headless_frame_format_logged)
++							{
++								decoder->headless_frame_format_logged = true;
++								int32_t img_fmt = -1, img_w = 0, img_h = 0;
++								AImage_getFormat(image, &img_fmt);
++								AImage_getWidth(image, &img_w);
++								AImage_getHeight(image, &img_h);
++								int32_t ahb_fmt = -1, ahb_stride = -1;
++								AHardwareBuffer *hb_diag = NULL;
++								if(AImage_getHardwareBuffer(image, &hb_diag) == AMEDIA_OK && hb_diag)
++								{
++									AHardwareBuffer_Desc desc;
++									AHardwareBuffer_describe(hb_diag, &desc);
++									ahb_fmt = (int32_t)desc.format;
++									ahb_stride = (int32_t)desc.stride;
++								}
++								CHIAKI_LOGI(decoder->log, "Headless AI: frame format=0x%x %dx%d planes=%d software_decoder=%d Y len=%d row=%d pix=1 U len=%d row=%d pix=%d V len=%d row=%d pix=%d AHB format=0x%x stride=%d",
++									(int)img_fmt, (int)img_w, (int)img_h, (int)plane_count,
++									(int)decoder->headless_used_software_decoder,
++									(int)y_len, (int)y_stride,
++									(int)u_len, (int)u_stride, (int)u_pix,
++									(int)v_len, (int)v_stride, (int)v_pix,
++									(int)ahb_fmt, (int)ahb_stride);
++							}
+ 							if(planes_ok && (u_pix == 1 || u_pix == 2) && (v_pix == 1 || v_pix == 2))
+ 							{
+ 								// Learn the real output size from the
+@@ -482,11 +575,81 @@
+ 							}
+ 							else
+ 							{
+-								decoder->aim_frame_skipped++;
+-								if(decoder->aim_frame_skipped == 1 || decoder->aim_frame_skipped % 300 == 0)
+-									CHIAKI_LOGE(decoder->log, "Headless AI: unusable frame planes (planes_ok=%d, chroma pixel stride u=%d v=%d); %llu frames skipped, aim cannot fire",
+-										(int)planes_ok, (int)u_pix, (int)v_pix,
+-										(unsigned long long)decoder->aim_frame_skipped);
++								// Patch 11: AImage planes unusable
++								// (build #10: pixel stride 0). Before
++								// giving up, try the hardware buffer
++								// directly: gralloc sometimes hands
++								// out a CPU-readable linear layout
++								// through AHardwareBuffer_lock even
++								// when the AImage planes report no
++								// pixel stride. Only accept a KNOWN
++								// linear YUV format — 0x23
++								// (Y8Cb8Cr8_420) or 0x32315659
++								// (Y8CbCr_8_SMPTE170M, NV12-style
++								// Y + interleaved CbCr). Anything
++								// else (e.g. UBWC 0x7FA30C06) is
++								// not linear and must not be read
++								// as if it were — that would feed
++								// the model garbage. The locked
++								// layout is: Y plane first,
++								// desc.stride bytes/row, height
++								// rows; then interleaved CbCr,
++								// same stride, height/2 rows.
++								bool ahb_used = false;
++								AHardwareBuffer *hb = NULL;
++								if(AImage_getHardwareBuffer(image, &hb) == AMEDIA_OK && hb)
++								{
++									AHardwareBuffer_Desc desc;
++									AHardwareBuffer_describe(hb, &desc);
++									if(desc.format == 0x23 || desc.format == 0x32315659)
++									{
++										void *locked = NULL;
++										if(AHardwareBuffer_lock(hb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &locked) == 0 && locked)
++										{
++											int32_t w = 0, h = 0;
++											if(AImage_getWidth(image, &w) == AMEDIA_OK
++												&& AImage_getHeight(image, &h) == AMEDIA_OK && w > 0 && h > 0)
++											{
++												decoder->output_width = w;
++												decoder->output_height = h;
++											}
++											const uint8_t *y_locked = (const uint8_t *)locked;
++											const uint8_t *uv_locked = y_locked + (size_t)desc.stride * (size_t)decoder->output_height;
++											uint8_t *rgb = (uint8_t *)malloc(AIM_FRAME_BYTES);
++											if(rgb)
++											{
++												if(aim_yuv420_to_rgb640(y_locked, (int)desc.stride, uv_locked, (int)desc.stride, 2,
++													uv_locked + 1, (int)desc.stride, 2, decoder->output_width,
++													decoder->output_height, rgb))
++												{
++													struct timespec ts;
++													clock_gettime(CLOCK_MONOTONIC, &ts);
++													int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++													aim_frame_write(&decoder->aim_frame, rgb, ++decoder->aim_frame_seq, now_ms);
++													ahb_used = true;
++													if(decoder->aim_frame_seq == 1)
++														CHIAKI_LOGI(decoder->log, "Headless AI: first frame captured via AHardwareBuffer lock (format 0x%x, %dx%d)",
++															(int)desc.format, (int)decoder->output_width, (int)decoder->output_height);
++												}
++												free(rgb);
++											}
++											AHardwareBuffer_unlock(hb, NULL);
++										}
++									}
++									else if(decoder->aim_frame_skipped == 0)
++									{
++										CHIAKI_LOGI(decoder->log, "Headless AI: AHardwareBuffer format 0x%x is not linear YUV; lock path cannot help",
++											(int)desc.format);
++									}
++								}
++								if(!ahb_used)
++								{
++									decoder->aim_frame_skipped++;
++									if(decoder->aim_frame_skipped == 1 || decoder->aim_frame_skipped % 300 == 0)
++										CHIAKI_LOGE(decoder->log, "Headless AI: unusable frame planes (planes_ok=%d, chroma pixel stride u=%d v=%d); %llu frames skipped, aim cannot fire",
++											(int)planes_ok, (int)u_pix, (int)v_pix,
++											(unsigned long long)decoder->aim_frame_skipped);
++								}
+ 							}
+ 						}
+ 						else
+--- a/android/app/src/main/cpp/video-decoder.h
++++ b/android/app/src/main/cpp/video-decoder.h
+@@ -48,6 +48,17 @@
+ 	int consecutive_image_failures; // 5 in a row = stop trying to capture
+ 	int32_t output_width;
+ 	int32_t output_height;
++	// Patch 11: build #10 still got Frames: 0. The log proved the
++	// stride-2 theory wrong — the S25+ HEVC decoder delivers
++	// chroma pixel stride 0 (planes_ok=1, u=0 v=0, 4200 frames
++	// skipped), i.e. a non-linear / vendor-private (UBWC) layout
++	// that has no CPU-readable pixel stride at all. These fields
++	// support the patch-11 fix: log the real frame format once,
++	// prefer a software decoder (linear frames) in headless mode,
++	// and fall back to an AHardwareBuffer lock when AImage planes
++	// are unusable.
++	bool headless_frame_format_logged; // first-frame diagnostics done
++	bool headless_used_software_decoder; // headless codec is a software decoder
+ } AndroidChiakiVideoDecoder;
+ 
+ ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec);
+--- a/android/app/src/main/cpp/aim_frame.h
++++ b/android/app/src/main/cpp/aim_frame.h
+@@ -56,11 +56,15 @@
+ // src_w/src_h are the full decoded size (e.g. 1920x1080). Strides are
+ // per-plane row strides in bytes. Chroma is 2x subsampled.
+ // u_pixel_stride / v_pixel_stride are the per-plane PIXEL strides:
+-// 1 for planar I420, 2 for interleaved NV12/NV21 (the form Qualcomm
+-// MediaCodec decoders deliver on most phones, including the S25+).
++// 1 for planar I420, 2 for interleaved NV12/NV21.
+ // Patch 10: the old code required pixel stride 1 and the caller
+-// silently skipped every frame on stride-2 devices — the detector
+-// never saw a frame and the aim never fired, with no log at all.
++// silently skipped every other frame — the detector never saw a
++// frame and the aim never fired, with no log at all.
++// Patch 11 correction: on Ashton's S25+ the hardware HEVC decoder
++// actually delivers pixel stride 0 (build #10 log), i.e. a
++// vendor-private UBWC layout with no linear stride at all. Stride
++// 0 must be rejected here, never read as stride 1; patch 11 gets
++// linear frames from a software decoder instead.
+ // Returns false on a bad size/stride instead of crashing.
+ bool aim_yuv420_to_rgb640(const uint8_t *y_plane, int y_stride,
+ 	const uint8_t *u_plane, int u_stride, int u_pixel_stride,
