@@ -1,0 +1,214 @@
+# 15-hud-format-crash-fix.patch — patch 14 crash-on-connect fix
+# Apply from the fork root, AFTER patches 01-14:
+#   patch -p1 < patches/15-hud-format-crash-fix.patch
+#
+# Evidence: Ashton installed green push build run #17 (patches 01-14)
+# and reported 2026-12-18 22:22 MST: "Everything works bus as soon as
+# it connects the app crashes or stops the stream".
+# Session log chiaki_session_2026-12-18_22-21-19-818.log is exactly
+# 4096 bytes, ending mid-line "Senkusha completed succe", headless
+# decoder video/avc 960x540 software c2.android.avc.decoder, session/
+# ctrl/login/Senkusha success (RTT ~6 ms, MTU 1454 both ways), then
+# nothing. log.c had no fflush/setvbuf, so 4096 bytes is the first
+# stdio buffer: process death (Kotlin exception or native crash)
+# loses everything after it. The log therefore does NOT prove death
+# at the Senkusha->Takion-v12 transition; Takion/profile/frame lines
+# after byte 4096 would be buffered and lost. A graceful stream quit
+# would fclose via sessionFree and flush a complete log.
+#
+# Concrete crash bug found by audit (Ashton later said it returns
+# to the console list with a message, which suggests a StreamStateQuit
+# dialog — "Session has quit: <reason>" — rather than process death;
+# exact message still needed. If the stream quit before frames flowed,
+# this HUD bug was latent and would crash within 500 ms of the first
+# frame once the quit cause is fixed. Patch 15 fixes it either way and
+# flushes the log so the next quit reason is conclusive):
+# Patch 14 HUD line in StreamActivity.updateHeadlessDebug():
+#   "L2 $l2Pct%  Pull %+d/%+d%%  Str $strengthPct%%".format(...)
+# The L2 literal % was not escaped. After interpolation Formatter
+# sees e.g. "L2 0%  Pull ..." and parses "%  P" as a format
+# specifier, throwing DuplicateFormatFlagsException /
+# UnknownFormatConversionException. debugRunnable runs on the main
+# thread every 500 ms with no catch, and updateHeadlessDebug only
+# reaches that line once framesSeen > 0 — i.e. as soon as the stream
+# connects and the first frame arrives. Headless OFF returns before
+# the HUD; Frames: 0 returns before the format line. Build #16 had
+# no such line, which is why it stayed open.
+#
+# Fix + fail-open hardening (hitbox/snappy behaviour unchanged):
+# - Escape the L2 literal percent as %%.
+# - debugRunnable catches Throwable and always reschedules; HUD can
+#   never crash the app/stream again.
+# - StreamSession aim helpers (getAimFrame/setAimEnabled/
+#   setAimTarget/refreshAimStrength/getAimDiagnostics) catch
+#   Throwable and fail open (aim off / HUD zeros, stream continues).
+# - AimAssistEngine poll catches Throwable (not just Exception) and
+#   reschedules in finally; a TFLite/JNI Error cannot crash the app.
+# - Headless 33 ms controller resend catches Throwable and always
+#   reschedules.
+# - log.c fflush per line so a future crash log is complete.
+# JNI audit: sessionSetAimStrength/sessionGetAimDiagnostics Kotlin
+# declarations, JNI_FCN names and signatures match; diagnostics
+# float[14] handling is sound. Native aim core/mutex/prediction and
+# sticky picker show no crash-on-connect path. Normal/OFF mode,
+# black headless screen, DS4/touchpad, story/offline only preserved.
+#
+--- a/android/app/src/main/cpp/log.c
++++ b/android/app/src/main/cpp/log.c
+@@ -68,6 +68,13 @@
+ 	}
+ 	fwrite(msg, strlen(msg), 1, f);
+ 	fwrite("\n", 1, 1, f);
++	// Patch 15: flush every line. Without this the session log is
++	// stdio-buffered (4096 bytes on Ashton's S25+): a crash loses
++	// everything after the first buffer, so his patch-14 log ended
++	// mid-line at exactly 4096 bytes ("Senkusha completed succe")
++	// and hid the real crash point. Session logs are low-rate;
++	// flushing per line is cheap and makes the next log conclusive.
++	fflush(f);
+ }
+ 
+ ChiakiErrorCode android_chiaki_file_log_init(ChiakiLog *log, uint32_t level, const char *file)
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
+@@ -185,11 +185,19 @@
+ 						hasFreshTarget = false
+ 				}
+ 			}
+-			catch(e: Exception)
++			catch(t: Throwable)
+ 			{
+-				Log.w(TAG, "Poll failed: ${e.message}")
++				// Patch 15: catch Throwable, not just Exception. A
++				// TFLite/JNI Error (e.g. UnsatisfiedLinkError) on this
++				// HandlerThread would otherwise crash the whole app;
++				// aim must fail open and keep polling/streaming.
++				Log.w(TAG, "Poll failed: ${t.message}")
++			}
++			finally
++			{
++				if(running)
++					handler?.postDelayed(this, POLL_INTERVAL_MS)
+ 			}
+-			handler?.postDelayed(this, POLL_INTERVAL_MS)
+ 		}
+ 	}
+ 
+--- a/android/app/src/main/java/com/metallic/chiaki/session/StreamInput.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/session/StreamInput.kt
+@@ -192,8 +192,15 @@
+ 		{
+ 			override fun run()
+ 			{
+-				controllerStateUpdated()
+-				resendHandler.postDelayed(this, 33)
++				// Patch 15: headless-only helper; fail open and
++				// always reschedule so one bad controller update
++				// cannot crash the main thread or kill the resend.
++				try { controllerStateUpdated() }
++				catch(t: Throwable)
++				{
++					android.util.Log.w("StreamInput", "Headless controller resend failed, continuing: ${t.message}")
++				}
++				finally { resendHandler.postDelayed(this, 33) }
+ 			}
+ 		}
+ 
+--- a/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
+@@ -163,7 +163,11 @@
+ 	}
+ 
+ 	// Headless AI frame handoff, used by AimAssistEngine.
+-	fun getAimFrame(rgb: ByteArray): Long = session?.getAimFrame(rgb) ?: -1
++	// Patch 15: aim helpers fail open — a JNI/linkage error here must
++	// never take down the stream or controller path.
++	fun getAimFrame(rgb: ByteArray): Long =
++		try { session?.getAimFrame(rgb) ?: -1 }
++		catch(t: Throwable) { Log.w("StreamSession", "getAimFrame failed, aim off this poll: ${t.message}"); -1 }
+ 
+ 	// Patch 06: runtime aim on/off for the on-screen headless button.
+ 	// This only flips the native aim core + engine state for this
+@@ -174,25 +178,39 @@
+ 	fun setAimEnabled(enabled: Boolean)
+ 	{
+ 		aimAssistStrength = input.preferences.headlessAimStrength / 100f
+-		session?.setHeadlessAimAssist(enabled, aimAssistStrength)
++		try { session?.setHeadlessAimAssist(enabled, aimAssistStrength) }
++		catch(t: Throwable) { Log.w("StreamSession", "setAimEnabled failed, continuing stream: ${t.message}") }
+ 	}
+ 	fun setAimTarget(x: Float, y: Float, confidence: Float, seq: Long)
+ 	{
+-		session?.setAimTarget(x, y, confidence, seq)
++		try { session?.setAimTarget(x, y, confidence, seq) }
++		catch(t: Throwable) { Log.w("StreamSession", "setAimTarget failed, aim off this poll: ${t.message}") }
+ 	}
+ 
+ 	// Patch 14: refresh strength on a retained session too (for
+ 	// example after returning from Settings). This does not flip the
+ 	// runtime pause state or touch the decoder.
++	// Patch 15: called from StreamActivity.onResume before resume();
++	// on a first connect session is still null (no JNI call), and on a
++	// retained session any linkage/native error must fail open rather
++	// than crash onResume.
+ 	fun refreshAimStrength()
+ 	{
+ 		aimAssistStrength = input.preferences.headlessAimStrength / 100f
+ 		if(headlessAimAssistEnabled)
+-			session?.setAimStrength(aimAssistStrength)
++		{
++			try { session?.setAimStrength(aimAssistStrength) }
++			catch(t: Throwable) { Log.w("StreamSession", "refreshAimStrength failed, continuing stream: ${t.message}") }
++		}
+ 	}
+ 
+ 	fun getAimDiagnostics(): FloatArray =
+-		session?.getAimDiagnostics() ?: FloatArray(14)
++		try { session?.getAimDiagnostics() ?: FloatArray(14) }
++		catch(t: Throwable)
++		{
++			Log.w("StreamSession", "getAimDiagnostics failed, HUD shows zeros: ${t.message}")
++			FloatArray(14)
++		}
+ 
+ 	fun setLoginPin(pin: String)
+ 	{
+--- a/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
+@@ -80,8 +80,16 @@
+ 	{
+ 		override fun run()
+ 		{
+-			updateHeadlessDebug()
+-			debugHandler.postDelayed(this, 500)
++			// Patch 15: the HUD is a diagnostic helper only. It must
++			// never be able to crash the app/stream (patch 14's HUD
++			// format string did exactly that on connect), so fail
++			// open and always reschedule.
++			try { updateHeadlessDebug() }
++			catch(t: Throwable)
++			{
++				android.util.Log.w("StreamActivity", "Headless debug HUD failed, continuing stream: ${t.message}")
++			}
++			finally { debugHandler.postDelayed(this, 500) }
+ 		}
+ 	}
+ 
+@@ -433,7 +441,16 @@
+ 		binding.headlessDebugText.text =
+ 			"Frames: ${engine.framesSeen}  Det: ${engine.detectionsTotal}  Infer: ${engine.lastDetectMs}ms\n" +
+ 			"$targetLine\n" +
+-			"L2 $l2Pct%  Pull %+d/%+d%%  Str $strengthPct%%".format(pullXPct, pullYPct)
++			// Patch 15 crash fix: every literal % in a String.format
++			// template must be escaped as %%. Patch 14 wrote
++			// "L2 $l2Pct%  Pull ..." — after interpolation that is
++			// e.g. "L2 0%  Pull %+d...", so Formatter parsed
++			// "%  P" as a format specifier and threw
++			// DuplicateFormatFlags/UnknownFormatConversion on the
++			// main thread as soon as framesSeen > 0, crashing the
++			// app on connect. The Str % was already escaped; L2's
++			// was not.
++			"L2 $l2Pct%%  Pull %+d/%+d%%  Str $strengthPct%%".format(pullXPct, pullYPct)
+ 	}
+ 
+ 	private fun toggleHeadlessAim()
