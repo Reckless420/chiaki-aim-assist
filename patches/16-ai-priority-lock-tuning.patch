@@ -1,0 +1,775 @@
+--- a/android/app/src/main/cpp/aim_assist.c
++++ b/android/app/src/main/cpp/aim_assist.c
+@@ -2,38 +2,77 @@
+ //
+ // aim_assist.c — gentle stick magnetism. See aim_assist.h for the contract.
+ //
+-// Patch 14 maths, in plain words:
+-//   error vector = target - screen centre, normalised (-0.5..0.5).
+-//   proportional magnitude = clamp(|error| * 4, 0, 1)
+-//                            * strength * AUTHORITY (0.75).
+-//   floor magnitude = strength * 22% stick, tapered in between
+-//                     |error| 0.015 and 0.04.
+-//   desired magnitude = max(proportional, floor), direction preserved.
+-// Snappy tuning at strength 1 gives 6% stick at 0.02 screen error,
+-// 13.2% at 0.03, 22% at 0.05, 30% at 0.10 and 54% at 0.18. The old
+-// gain-2, no-floor maths gave only 2.4%, 3.6%, 6%, 12% and 21.6% for
+-// the same errors, so small/medium corrections could fall inside the
+-// game's own stick deadzone and feel like no pull at all.
++// Patch 16 maths, in plain words (Ashton's first working pull test,
++// patch 15, 2026-12-18: pulling, but not locking, fighting him, and
++// shooting far left/right when he moved the right stick onto a person):
+ //
+-// Smoothing is time-based (tau 40 ms), not per-controller-event: at
+-// the 33 ms resend rate the first step reaches ~56% of desired and
+-// the second ~81%, instead of v1's slow 25%-per-update ramp when
+-// Motion was off. User-stick scaling is gentler too: scale =
+-// clamp(1 - 0.35*|user stick|, 0.65, 1), so a half-pushed stick
+-// keeps 82.5% of the assist. Output is user + smoothed correction,
+-// clamped to int16. Authority is capped at 75% inside the hitbox;
+-// the stop radius, tapered floor and capped prediction keep this
+-// from becoming an uncontrolled snap on the delayed stream.
++// Patch 14/15 computed a CORRECTION and stacked it on top of the
++// user's stick: output = user + correction * (1 - 0.35*|user|).
++// At 10% screen error the correction alone was 30% stick; with the
++// user pushing 50% toward the bot the total was ~75%, and at 18%
++// error ~95%. On a ~166 ms detector cadence plus stream delay that
++// total kept driving long after the crosshair reached the chest, so
++// it shot past, left the release box, dropped the lock, and felt
++// like fighting. There was also no braking: pull only fell when a
++// newer, smaller-error detection arrived.
++//
++// Patch 16 is TOTAL-OUTPUT control. From the predicted error it
++// computes a desired TOTAL stick T (user + AI together):
++//   proportional = clamp(|predicted error| * 3.4, 0, 1)
++//                  * strength * AUTHORITY (0.68)
++//   floor = strength * 18% stick, tapered in 0.018..0.045 error
++//   |T| = max(proportional, floor), direction = predicted error
++// Desired total at strength 1: error 0.02 -> 4.6% stick, 0.03 ->
++// 8.0%, 0.05 -> 18%, 0.10 -> 23.1%, 0.18 -> 41.6%, 0.25 -> 57.8%.
++// Ashton clarified the lock behaviour: "stays on target even if
++// I'm accidentally pulling away... focuses more on its aim input
++// until I let go of aim." So while L2 is held and the target is
++// locked, AI input OUTRANKS the right stick: correction =
++// smoothed desired total - user's current stick. Pulling away,
++// pushing sideways, or pushing too hard toward the target are all
++// cancelled back to the desired total, so the crosshair stays on
++// the chest instead of stacking past it or being dragged off it.
++// The final stick sent to the game is still just the capped
++// desired total (<=68% at strength 1), so the large arithmetic
++// correction when cancelling a full away-push cannot overshoot.
++// Exits are explicit: L2 release immediately returns full user
++// control (pull clears that update), leaving the release box
++// unlocks, and a lost target fades AI priority out 250..450 ms
++// age before unlocking at 500 ms. A deliberate hard push does NOT
++// break the lock while L2 is held, per Ashton's instruction; if
++// detection is wrong, releasing L2 is the escape.
++// Desired-total smoothing is asymmetric: attack tau 45 ms
++// (snappy), release tau 18 ms (brakes fast as error closes).
++//
++// Derivative damping: predicted error = smoothed chest error +
++// chest velocity * horizon, horizon = target age + 110 ms capped
++// at 230 ms, displacement capped at 5.5% of screen. Chest velocity
++// includes camera motion, so as the crosshair closes on the chest
++// the predicted error shrinks and pull brakes BEFORE crossing.
++// Chest position itself is lightly smoothed (snap on big jumps).
++//
++// Lock persistence: pull fades out 250..450 ms target age, lock
++// identity survives to 500 ms, locked confidence floor drops to
++// 0.30, and brief L2 dips (<180 ms) keep the lock. One missed or
++// weak detection no longer drops the lock and forces reacquire.
++//
++// Delayed-stream simulation (1D, detector 166 ms, measurement
++// delay 200 ms, camera 0.9 screen/s at full stick, initial error
++// 18%): overshoot 5.2% -> 1.7% of screen with user still,
++// 27.7% -> 1.7% with constant half-stick toward, 8.3% -> 1.7%
++// with proportional user push, and constant half-stick pull-away
++// is cancelled so the aim still centres while L2 is held.
+ 
+ #include "aim_assist.h"
+ 
+ #include <math.h>
+ #include <string.h>
+ 
+-#define AIM_GAIN 4.0f
+-#define AIM_AUTHORITY 0.75f
+-#define AIM_SMOOTH_TAU_MS 40.0f
+-#define AIM_DECAY_TAU_MS 50.0f
++#define AIM_GAIN 3.4f
++#define AIM_AUTHORITY 0.68f
++#define AIM_ATTACK_TAU_MS 45.0f
++#define AIM_RELEASE_TAU_MS 18.0f
++#define AIM_DECAY_TAU_MS 35.0f
+ 
+ static float clampf(float v, float lo, float hi)
+ {
+@@ -66,12 +105,16 @@
+ 		assist->has_target = false;
+ 		assist->smooth_x = 0.0f;
+ 		assist->smooth_y = 0.0f;
++		assist->smooth_total_x = 0.0f;
++		assist->smooth_total_y = 0.0f;
+ 		assist->last_pull_x = 0.0f;
+ 		assist->last_pull_y = 0.0f;
+ 		assist->locked = false;
+ 		assist->target_vel_x = 0.0f;
+ 		assist->target_vel_y = 0.0f;
+ 		assist->has_prev_target = false;
++		assist->has_smooth_target = false;
++		assist->l2_released_since_ms = 0;
+ 	}
+ 	pthread_mutex_unlock(&assist->mutex);
+ }
+@@ -86,6 +129,8 @@
+ 		// instead of letting it decay over the next dozen updates.
+ 		assist->smooth_x = 0.0f;
+ 		assist->smooth_y = 0.0f;
++		assist->smooth_total_x = 0.0f;
++		assist->smooth_total_y = 0.0f;
+ 		assist->last_pull_x = 0.0f;
+ 		assist->last_pull_y = 0.0f;
+ 	}
+@@ -106,18 +151,24 @@
+ 		// a continuous track: plausible detector interval and no big
+ 		// jump (a jump usually means the picker switched person).
+ 		bool continuous = false;
++		float jump = 0.0f;
++		int64_t target_dt_ms = assist->has_prev_target ?
++			now_ms - assist->prev_target_time_ms : 0;
+ 		if(assist->has_prev_target)
+ 		{
+-			int64_t dt_ms = now_ms - assist->prev_target_time_ms;
+ 			float jump_x = new_x - assist->prev_target_x;
+ 			float jump_y = new_y - assist->prev_target_y;
+-			float jump = sqrtf(jump_x * jump_x + jump_y * jump_y);
+-			if(dt_ms >= 30 && dt_ms <= 400 && jump <= 0.25f)
++			jump = sqrtf(jump_x * jump_x + jump_y * jump_y);
++			// Patch 16: tighter continuity gate (was jump <= 0.25,
++			// velocity cap 0.8). A >16% jump in one detector cycle
++			// is a picker switch or a fast flick, not trackable
++			// motion; trusting its velocity amplified overshoot.
++			if(target_dt_ms >= 30 && target_dt_ms <= 400 && jump <= 0.16f)
+ 			{
+-				float raw_vel_x = clampf(jump_x * 1000.0f / (float)dt_ms, -0.8f, 0.8f);
+-				float raw_vel_y = clampf(jump_y * 1000.0f / (float)dt_ms, -0.8f, 0.8f);
+-				assist->target_vel_x += (raw_vel_x - assist->target_vel_x) * 0.35f;
+-				assist->target_vel_y += (raw_vel_y - assist->target_vel_y) * 0.35f;
++				float raw_vel_x = clampf(jump_x * 1000.0f / (float)target_dt_ms, -0.65f, 0.65f);
++				float raw_vel_y = clampf(jump_y * 1000.0f / (float)target_dt_ms, -0.65f, 0.65f);
++				assist->target_vel_x += (raw_vel_x - assist->target_vel_x) * 0.30f;
++				assist->target_vel_y += (raw_vel_y - assist->target_vel_y) * 0.30f;
+ 				continuous = true;
+ 			}
+ 		}
+@@ -126,6 +177,26 @@
+ 			assist->target_vel_x = 0.0f;
+ 			assist->target_vel_y = 0.0f;
+ 		}
++		// Patch 16 chest smoothing: blend small frame-to-frame box
++		// jitter, snap on big jumps so a new target is not lagged.
++		if(assist->has_smooth_target && target_dt_ms >= 30 &&
++			target_dt_ms <= 400 && jump <= 0.08f)
++		{
++			// Blend jitter, but follow real closing motion:
++			// alpha rises to 1.0 at an 8% jump so smoothing lag
++			// does not defeat derivative braking.
++			float blend = jump / 0.08f;
++			if(blend < 0.65f)
++				blend = 0.65f;
++			assist->smooth_target_x += (new_x - assist->smooth_target_x) * blend;
++			assist->smooth_target_y += (new_y - assist->smooth_target_y) * blend;
++		}
++		else
++		{
++			assist->smooth_target_x = new_x;
++			assist->smooth_target_y = new_y;
++		}
++		assist->has_smooth_target = true;
+ 		assist->prev_target_x = new_x;
+ 		assist->prev_target_y = new_y;
+ 		assist->prev_target_time_ms = now_ms;
+@@ -163,6 +234,10 @@
+ 
+ 	pthread_mutex_lock(&assist->mutex);
+ 	assist->last_l2_state = l2_state;
++	assist->last_user_x = (float)in_x;
++	assist->last_user_y = (float)in_y;
++	assist->last_total_x = (float)in_x;
++	assist->last_total_y = (float)in_y;
+ 
+ 	// Time-based smoothing/decay. The first call after init uses a
+ 	// nominal 16 ms step; later steps are clamped so a long pause
+@@ -173,88 +248,111 @@
+ 	if(dt_ms > 100)
+ 		dt_ms = 100;
+ 	assist->last_apply_ms = now_ms;
+-	float smooth_alpha = 1.0f - expf(-(float)dt_ms / AIM_SMOOTH_TAU_MS);
+ 	float decay = expf(-(float)dt_ms / AIM_DECAY_TAU_MS);
+ 
+-	// Scale down by the user's own stick, but less aggressively than
+-	// v1 (which halved the assist at half stick and nearly erased it
+-	// at 80% stick). Snappy patch 14 keeps 82.5% at half stick and
+-	// never drops below 65% before the final int16 clamp.
+-	float user_mag = sqrtf((float)in_x * (float)in_x + (float)in_y * (float)in_y) / (float)AIM_ASSIST_STICK_MAX;
+-	float user_scale = clampf(1.0f - 0.35f * user_mag, 0.65f, 1.0f);
+-
+-	// Gate 1: off, or not aiming — pass the user's stick through untouched.
++	// Gate 1: off, or not aiming — pass the user's stick through
++	// untouched. Patch 16: a brief L2 dip keeps the lock identity
++	// (no pull while low) so trigger flicker does not force a
++	// reacquire inside the inner hitbox.
+ 	if(!assist->enabled || l2_state < AIM_ASSIST_L2_THRESHOLD)
+ 	{
+ 		assist->smooth_x = 0.0f;
+ 		assist->smooth_y = 0.0f;
++		assist->smooth_total_x = 0.0f;
++		assist->smooth_total_y = 0.0f;
+ 		assist->last_pull_x = 0.0f;
+ 		assist->last_pull_y = 0.0f;
+-		// Releasing L2 ends the lock: the next aim must reacquire
+-		// inside the inner hitbox.
+-		assist->locked = false;
++		if(!assist->enabled)
++		{
++			assist->locked = false;
++			assist->l2_released_since_ms = 0;
++		}
++		else
++		{
++			if(assist->l2_released_since_ms == 0)
++				assist->l2_released_since_ms = now_ms;
++			if(now_ms - assist->l2_released_since_ms > AIM_ASSIST_L2_LOCK_GRACE_MS)
++				assist->locked = false;
++		}
+ 		pthread_mutex_unlock(&assist->mutex);
+ 		return false;
+ 	}
++	assist->l2_released_since_ms = 0;
+ 
+-	// Gate 2: no target, weak target, or stale target — decay whatever
+-	// pull was in flight and pass the stick through.
++	// Gate 2: no usable target. Patch 16 fades pull out between
++	// 250 ms and 450 ms target age instead of cutting at 250 ms,
++	// and keeps the lock to 500 ms for one missed detection.
++	int64_t target_age_ms = assist->has_target ?
++		now_ms - assist->target_time_ms : -1;
++	if(assist->has_target && target_age_ms > AIM_ASSIST_LOCK_GRACE_MS)
++		assist->locked = false;
++	float age_fade = 1.0f;
++	if(target_age_ms > AIM_ASSIST_TARGET_STALE_MS)
++		age_fade = clampf(1.0f - (float)(target_age_ms - AIM_ASSIST_TARGET_STALE_MS) /
++			(float)(AIM_ASSIST_PULL_FADE_END_MS - AIM_ASSIST_TARGET_STALE_MS),
++			0.0f, 1.0f);
+ 	bool usable = assist->has_target
+ 		&& assist->locked
+-		&& assist->target_confidence >= AIM_ASSIST_MIN_CONFIDENCE
+-		&& (now_ms - assist->target_time_ms) <= AIM_ASSIST_TARGET_STALE_MS;
+-	if(assist->has_target
+-		&& (now_ms - assist->target_time_ms) > AIM_ASSIST_TARGET_STALE_MS)
+-		assist->locked = false;
++		&& assist->target_confidence >= AIM_ASSIST_LOCKED_MIN_CONFIDENCE
++		&& target_age_ms <= AIM_ASSIST_PULL_FADE_END_MS
++		&& age_fade > 0.0f;
+ 	if(!usable)
+ 	{
+ 		assist->smooth_x *= decay;
+ 		assist->smooth_y *= decay;
++		assist->smooth_total_x *= decay;
++		assist->smooth_total_y *= decay;
+ 		if(fabsf(assist->smooth_x) < 1.0f && fabsf(assist->smooth_y) < 1.0f)
+ 		{
+ 			assist->smooth_x = 0.0f;
+ 			assist->smooth_y = 0.0f;
+ 		}
+-		float sx = assist->smooth_x * user_scale;
+-		float sy = assist->smooth_y * user_scale;
++		float sx = assist->smooth_x;
++		float sy = assist->smooth_y;
+ 		assist->last_pull_x = sx;
+ 		assist->last_pull_y = sy;
+ 		bool changed = sx != 0.0f || sy != 0.0f;
++		if(changed)
++		{
++			*out_x = (int16_t)clampf((float)in_x + sx, -32768.0f, 32767.0f);
++			*out_y = (int16_t)clampf((float)in_y + sy, -32768.0f, 32767.0f);
++			assist->last_total_x = (float)*out_x;
++			assist->last_total_y = (float)*out_y;
++		}
+ 		pthread_mutex_unlock(&assist->mutex);
+-		if(!changed)
+-			return false;
+-		*out_x = (int16_t)clampf((float)in_x + sx, -32768.0f, 32767.0f);
+-		*out_y = (int16_t)clampf((float)in_y + sy, -32768.0f, 32767.0f);
+-		return true;
++		return changed;
+ 	}
+ 
+-	// Error from screen centre. Positive x = target is to the right,
+-	// so the stick must push right (positive). Positive y = target is
+-	// below centre; Chiaki's right_y is positive downwards (same
+-	// convention as the DS4 right stick via StreamInput), so the sign
+-	// is used as-is.
+-	// Modest prediction for the proven 100 ms inference + 66 ms poll
+-	// cadence and stream delay. Lead is target age + 70 ms, capped at
+-	// 170 ms, and predicted displacement is capped at 3.5% of screen
+-	// so a noisy velocity estimate cannot throw the aim.
+-	int64_t target_age_ms = now_ms - assist->target_time_ms;
+-	float lead_ms = (float)target_age_ms + 70.0f;
+-	if(lead_ms < 70.0f)
+-		lead_ms = 70.0f;
+-	if(lead_ms > 170.0f)
+-		lead_ms = 170.0f;
++	// Predicted error from the smoothed chest. Positive x = target
++	// right, stick pushes right. Positive y = target below centre;
++	// Chiaki right_y is positive downwards, sign used as-is.
++	// Horizon = target age + 110 ms, capped 230 ms; displacement
++	// capped at 5.5% of screen. Chest velocity includes camera
++	// motion, so this is derivative damping: closing fast shrinks
++	// predicted error and brakes pull before crossing the chest.
++	float base_x = assist->has_smooth_target ?
++		assist->smooth_target_x : assist->target_x;
++	float base_y = assist->has_smooth_target ?
++		assist->smooth_target_y : assist->target_y;
++	float lead_ms = (float)target_age_ms + 110.0f;
++	if(lead_ms < 120.0f)
++		lead_ms = 120.0f;
++	if(lead_ms > 230.0f)
++		lead_ms = 230.0f;
+ 	float pred_dx = assist->target_vel_x * lead_ms / 1000.0f;
+ 	float pred_dy = assist->target_vel_y * lead_ms / 1000.0f;
+ 	float pred_mag = sqrtf(pred_dx * pred_dx + pred_dy * pred_dy);
+-	if(pred_mag > 0.035f)
++	if(pred_mag > 0.055f)
+ 	{
+-		pred_dx *= 0.035f / pred_mag;
+-		pred_dy *= 0.035f / pred_mag;
++		pred_dx *= 0.055f / pred_mag;
++		pred_dy *= 0.055f / pred_mag;
+ 	}
+-	float err_x = assist->target_x + pred_dx - 0.5f;
+-	float err_y = assist->target_y + pred_dy - 0.5f;
++	float err_x = base_x + pred_dx - 0.5f;
++	float err_y = base_y + pred_dy - 0.5f;
+ 	float err_mag = sqrtf(err_x * err_x + err_y * err_y);
+-	float desired_x = 0.0f, desired_y = 0.0f;
++
++	// Desired TOTAL stick (user + AI), normalised -1..1.
++	float total_x = 0.0f, total_y = 0.0f;
+ 	if(err_mag >= AIM_ASSIST_DEADZONE && assist->strength > 0.0f)
+ 	{
+ 		float proportional_mag = clampf(err_mag * AIM_GAIN, 0.0f, 1.0f)
+@@ -262,28 +360,70 @@
+ 		float floor_taper = clampf((err_mag - AIM_ASSIST_DEADZONE)
+ 			/ (AIM_ASSIST_FLOOR_FULL_ERROR - AIM_ASSIST_DEADZONE), 0.0f, 1.0f);
+ 		float floor_mag = assist->strength * AIM_ASSIST_OUTPUT_FLOOR * floor_taper;
+-		float desired_mag = proportional_mag > floor_mag ? proportional_mag : floor_mag;
++		float desired_mag = proportional_mag > floor_mag ?
++			proportional_mag : floor_mag;
+ 		float max_mag = assist->strength * AIM_AUTHORITY;
+ 		if(desired_mag > max_mag)
+ 			desired_mag = max_mag;
+-		desired_x = err_x / err_mag * desired_mag * (float)AIM_ASSIST_STICK_MAX;
+-		desired_y = err_y / err_mag * desired_mag * (float)AIM_ASSIST_STICK_MAX;
++		desired_mag *= age_fade;
++		total_x = err_x / err_mag * desired_mag;
++		total_y = err_y / err_mag * desired_mag;
+ 	}
++	float total_mag = sqrtf(total_x * total_x + total_y * total_y);
+ 
+-	// Smooth ramp toward the desired correction.
+-	assist->smooth_x += (desired_x - assist->smooth_x) * smooth_alpha;
+-	assist->smooth_y += (desired_y - assist->smooth_y) * smooth_alpha;
++	// AI-priority total-output control: smooth the desired TOTAL,
++	// then correction = desired total - user's current stick.
++	// Because the user's current stick is subtracted every update,
++	// accidental pull-away is cancelled immediately (no smoothing
++	// lag), and pushing too hard toward the target cannot stack
++	// past the desired total. Age fade blends priority back to
++	// the user as a lost target goes stale.
++	float smooth_total_mag = sqrtf(assist->smooth_total_x * assist->smooth_total_x +
++		assist->smooth_total_y * assist->smooth_total_y);
++	bool releasing = total_mag < smooth_total_mag ||
++		(total_x * assist->smooth_total_x + total_y * assist->smooth_total_y) < 0.0f;
++	float tau_ms = releasing ? AIM_RELEASE_TAU_MS : AIM_ATTACK_TAU_MS;
++	float smooth_alpha = 1.0f - expf(-(float)dt_ms / tau_ms);
++	assist->smooth_total_x += (total_x - assist->smooth_total_x) * smooth_alpha;
++	assist->smooth_total_y += (total_y - assist->smooth_total_y) * smooth_alpha;
++
++	float user_x = (float)in_x / (float)AIM_ASSIST_STICK_MAX;
++	float user_y = (float)in_y / (float)AIM_ASSIST_STICK_MAX;
++	// Priority weight scales with strength: 100 = full AI priority
++	// while locked, 0 = user stick untouched.
++	float priority = age_fade * assist->strength;
++	float desired_x = priority * (assist->smooth_total_x - user_x) *
++		(float)AIM_ASSIST_STICK_MAX;
++	float desired_y = priority * (assist->smooth_total_y - user_y) *
++		(float)AIM_ASSIST_STICK_MAX;
++	// Correction arithmetic may exceed full stick when cancelling
++	// a full away-push; the final total remains capped by the
++	// desired total above. Cap only to a sane bound.
++	float corr_mag = sqrtf(desired_x * desired_x + desired_y * desired_y);
++	float corr_max = assist->strength * (1.0f + AIM_AUTHORITY) *
++		(float)AIM_ASSIST_STICK_MAX;
++	if(corr_mag > corr_max && corr_mag > 0.0f)
++	{
++		desired_x *= corr_max / corr_mag;
++		desired_y *= corr_max / corr_mag;
++	}
++	assist->smooth_x = desired_x;
++	assist->smooth_y = desired_y;
+ 
+-	float sx = assist->smooth_x * user_scale;
+-	float sy = assist->smooth_y * user_scale;
++	float sx = assist->smooth_x;
++	float sy = assist->smooth_y;
+ 	assist->last_pull_x = sx;
+ 	assist->last_pull_y = sy;
+-	pthread_mutex_unlock(&assist->mutex);
+-
+ 	if(fabsf(sx) < 1.0f && fabsf(sy) < 1.0f)
++	{
++		pthread_mutex_unlock(&assist->mutex);
+ 		return false;
++	}
+ 	*out_x = (int16_t)clampf((float)in_x + sx, -32768.0f, 32767.0f);
+ 	*out_y = (int16_t)clampf((float)in_y + sy, -32768.0f, 32767.0f);
++	assist->last_total_x = (float)*out_x;
++	assist->last_total_y = (float)*out_y;
++	pthread_mutex_unlock(&assist->mutex);
+ 	return true;
+ }
+ 
+@@ -294,14 +434,20 @@
+ 	out->enabled = assist->enabled;
+ 	out->strength = assist->strength;
+ 	out->has_target = assist->has_target;
+-	out->target_x = assist->target_x;
+-	out->target_y = assist->target_y;
++	out->target_x = assist->has_smooth_target ?
++		assist->smooth_target_x : assist->target_x;
++	out->target_y = assist->has_smooth_target ?
++		assist->smooth_target_y : assist->target_y;
+ 	out->target_confidence = assist->target_confidence;
+-	out->error_x = assist->has_target ? assist->target_x - 0.5f : 0.0f;
+-	out->error_y = assist->has_target ? assist->target_y - 0.5f : 0.0f;
++	out->error_x = assist->has_target ? out->target_x - 0.5f : 0.0f;
++	out->error_y = assist->has_target ? out->target_y - 0.5f : 0.0f;
+ 	out->l2_state = assist->last_l2_state;
+ 	out->pull_x = assist->last_pull_x;
+ 	out->pull_y = assist->last_pull_y;
++	out->user_x = assist->last_user_x;
++	out->user_y = assist->last_user_y;
++	out->total_x = assist->last_total_x;
++	out->total_y = assist->last_total_y;
+ 	out->target_age_ms = assist->has_target ? now_ms - assist->target_time_ms : -1;
+ 	out->locked = assist->locked;
+ 	out->in_acquire_box = assist->has_target && target_in_box(assist->target_x, assist->target_y,
+--- a/android/app/src/main/cpp/aim_assist.h
++++ b/android/app/src/main/cpp/aim_assist.h
+@@ -20,8 +20,9 @@
+ //     off-centre target does not produce a correction so small that
+ //     the game's own stick deadzone ignores it.
+ //   - No correction unless the user is aiming (L2 held past threshold).
+-//   - No correction with no target, a low-confidence target, or a stale
+-//     target (>150 ms old: the picture it came from is already history).
++//   - No correction with no target or a low-confidence target. Patch 16
++//     fades pull out between 250 ms and 450 ms target age and keeps the
++//     lock identity to 500 ms, so one missed detection does not drop it.
+ //   - It never touches buttons, triggers, the left stick, or the
+ //     touchpad. Only right_x / right_y.
+ //
+@@ -52,22 +53,35 @@
+ // the pull alive between detections for slow/close bots; a fast
+ // bot can still outrun a 250 ms-old picture — that is the trade-off.
+ #define AIM_ASSIST_TARGET_STALE_MS 250
++// Patch 16 lock persistence: pull fades to zero by 450 ms target age;
++// the lock itself survives to 500 ms (about three detector cycles at
++// the proven ~166 ms cadence), so one missed/weak detection does not
++// force a reacquire inside the inner hitbox.
++#define AIM_ASSIST_PULL_FADE_END_MS 450
++#define AIM_ASSIST_LOCK_GRACE_MS 500
++// Brief L2 dips below threshold (trigger flicker / quick re-press)
++// keep the lock for this long; no pull is applied while L2 is low.
++#define AIM_ASSIST_L2_LOCK_GRACE_MS 180
+ // Minimum confidence (0-1) a detection needs before it may move the stick.
++// Once locked, patch 16 accepts slightly weaker detections so a bot
++// flickering around 0.35 does not drop the lock every other frame.
+ #define AIM_ASSIST_MIN_CONFIDENCE 0.35f
++#define AIM_ASSIST_LOCKED_MIN_CONFIDENCE 0.30f
+ // Radial error smaller than this (normalised screen units) counts as
+ // "on target": no correction, so the stick does not jitter on a
+ // locked aim.
+-#define AIM_ASSIST_DEADZONE 0.015f
+-// Patch 14 game-deadzone output floor, as a fraction of full stick at
++#define AIM_ASSIST_DEADZONE 0.018f
++// Patch 16 game-deadzone output floor, as a fraction of full stick at
+ // strength 1.0. It tapers in from AIM_ASSIST_DEADZONE to
+ // AIM_ASSIST_FLOOR_FULL_ERROR, then stays at the floor until the
+-// proportional term overtakes it. Snappy patch-14 tuning at strength
+-// 1: error 0.02 -> 6% stick, 0.03 -> 13.2%, 0.05 -> 22%, 0.10 -> 30%,
+-// 0.18 -> 54%, release edge 0.25 -> 75% authority cap. The 1.5%
+-// stop radius, tapered floor, 40 ms smoothing and capped prediction
+-// are the anti-jitter/overshoot controls for the delayed picture.
+-#define AIM_ASSIST_OUTPUT_FLOOR 0.22f
+-#define AIM_ASSIST_FLOOR_FULL_ERROR 0.04f
++// proportional term overtakes it. This is now a desired TOTAL stick
++// (user + AI), not a correction stacked on top of the user. Desired
++// total at strength 1: error 0.02 -> 4.6% stick, 0.03 -> 8.0%,
++// 0.05 -> 18%, 0.10 -> 23.1%, 0.18 -> 41.6%, release edge 0.25 ->
++// 57.8% (authority cap 68%). Patch 14/15 stacked a 22-75% correction
++// on top of the user's own push, which shot past the target.
++#define AIM_ASSIST_OUTPUT_FLOOR 0.18f
++#define AIM_ASSIST_FLOOR_FULL_ERROR 0.045f
+ // Patch 14 hitbox around the crosshair (screen centre), as half-width
+ // and half-height in normalised screen units. Acquire box is therefore
+ // x 0.32..0.68 and y 0.32..0.68: the central 36% of screen width and
+@@ -100,6 +114,12 @@
+ 	// Kept between calls so the pull ramps in instead of jumping.
+ 	float smooth_x;
+ 	float smooth_y;
++	// Patch 16 smoothed desired TOTAL stick (normalised -1..1).
++	// While locked and L2 held, correction is computed from this
++	// minus the user's current stick, so accidental pull-away is
++	// cancelled immediately instead of after a smoothing lag.
++	float smooth_total_x;
++	float smooth_total_y;
+ 	// Patch 14 diagnostics from the most recent apply() call. Pull is
+ 	// the final AI correction after user-stick scaling, in stick
+ 	// units, before the int16 clamp. These fields let the HUD prove
+@@ -107,7 +127,15 @@
+ 	uint8_t last_l2_state;
+ 	float last_pull_x;
+ 	float last_pull_y;
++	// Patch 16 diagnostics: user's own right stick and the final total
++	// output (user + pull, clamped), in stick units. HUD shows Out so
++	// stacking/overshoot can be seen in one screenshot.
++	float last_user_x;
++	float last_user_y;
++	float last_total_x;
++	float last_total_y;
+ 	int64_t last_apply_ms;
++	int64_t l2_released_since_ms; // 0 while L2 is held past threshold
+ 	// Patch 14 hitbox lock + modest target-velocity prediction. The
+ 	// detector has no tracking IDs, so the Kotlin picker approximates
+ 	// stickiness by preferring the detection nearest the previous
+@@ -119,6 +147,11 @@
+ 	float prev_target_y;
+ 	int64_t prev_target_time_ms;
+ 	bool has_prev_target;
++	// Patch 16 chest smoothing: YOLO box centres jitter frame to frame;
++	// aim at a lightly smoothed chest (snap on big jumps / new target).
++	float smooth_target_x;
++	float smooth_target_y;
++	bool has_smooth_target;
+ 	// The detector and controller threads share this struct; the mutex
+ 	// guards target_* and smooth_* (pthread is in the NDK libc; no
+ 	// chiaki dependency, so this file stays host-testable).
+@@ -150,6 +183,10 @@
+ 	uint8_t l2_state;
+ 	float pull_x;
+ 	float pull_y;
++	float user_x;
++	float user_y;
++	float total_x;
++	float total_y;
+ 	int64_t target_age_ms; // -1 when there is no target
+ 	bool locked;
+ 	bool in_acquire_box;
+--- a/android/app/src/main/cpp/chiaki-jni.c
++++ b/android/app/src/main/cpp/chiaki-jni.c
+@@ -477,17 +477,17 @@
+ 	aim_assist_set_strength(&session->aim_assist, strength);
+ }
+ 
+-// Patch 14: HUD diagnostics. Returns:
++// Patch 14/16: HUD diagnostics. Returns:
+ // [enabled, strength, hasTarget, targetX, targetY, errorX, errorY,
+ //  l2State, pullX, pullY, targetAgeMs, locked, inAcquireBox,
+-//  inReleaseBox]
+-// Pull is normalised to full stick (-1..1); error is normalised
+-// screen units. This proves whether L2 reached the native core and
+-// what correction it actually produced on the last controller update.
++//  inReleaseBox, userX, userY, totalX, totalY]
++// Pull/user/total are normalised to full stick (-1..1); error is
++// normalised screen units. Patch 16 adds user + total output so
++// AI-priority override / stacking can be seen in one screenshot.
+ JNIEXPORT jfloatArray JNICALL JNI_FCN(sessionGetAimDiagnostics)(JNIEnv *env, jobject obj, jlong ptr)
+ {
+ 	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
+-	jfloat values[14] = { 0 };
++	jfloat values[18] = { 0 };
+ 	if(session)
+ 	{
+ 		AimAssistDiagnostics diag;
+@@ -506,10 +506,14 @@
+ 		values[11] = diag.locked ? 1.0f : 0.0f;
+ 		values[12] = diag.in_acquire_box ? 1.0f : 0.0f;
+ 		values[13] = diag.in_release_box ? 1.0f : 0.0f;
++		values[14] = diag.user_x / (jfloat)AIM_ASSIST_STICK_MAX;
++		values[15] = diag.user_y / (jfloat)AIM_ASSIST_STICK_MAX;
++		values[16] = diag.total_x / (jfloat)AIM_ASSIST_STICK_MAX;
++		values[17] = diag.total_y / (jfloat)AIM_ASSIST_STICK_MAX;
+ 	}
+-	jfloatArray result = E->NewFloatArray(env, 14);
++	jfloatArray result = E->NewFloatArray(env, 18);
+ 	if(result)
+-		E->SetFloatArrayRegion(env, result, 0, 14, values);
++		E->SetFloatArrayRegion(env, result, 0, 18, values);
+ 	return result;
+ }
+ 
+--- a/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/aimassist/AimAssistEngine.kt
+@@ -86,12 +86,18 @@
+ 	private var engineStartMs: Long = 0
+ 	private var lastNoFrameWarnMs: Long = 0
+ 	private var lastTargetAtMs: Long = 0
+-	// Patch 14 sticky target approximation. YOLO gives no tracking
+-	// IDs, so while a target is fresh we prefer the detection nearest
+-	// its previous chest point inside the release box. New targets
+-	// are acquired only inside the inner hitbox, closest to centre.
++	// Patch 14/16 sticky target approximation. YOLO gives no
++	// tracking IDs, so while a target is fresh we prefer the
++	// detection nearest its PREDICTED chest point inside the
++	// release box. Patch 16 tightens the switch gate from 0.18 to
++	// 0.10 residual around the prediction: a detection farther
++	// than that is treated as a different person, not a lock jump
++	// that shoots the aim left/right. New targets are acquired
++	// only inside the inner hitbox, closest to centre.
+ 	private var lastTargetX: Float = 0.5f
+ 	private var lastTargetY: Float = 0.5f
++	private var lastTargetVelX: Float = 0f // screen units / second
++	private var lastTargetVelY: Float = 0f
+ 
+ 	private val pollRunnable = object : Runnable
+ 	{
+@@ -123,14 +129,26 @@
+ 						// closest to the crosshair. Outside-box people
+ 						// are ignored, so the assist never drags the
+ 						// aim across the screen to a peripheral bot.
+-						val sticky = if(nowMs - lastTargetAtMs <= 500)
++						val sinceLastMs = nowMs - lastTargetAtMs
++						// Predict where the locked chest should be
++						// now (camera motion included), capped so a
++						// noisy velocity cannot drag the gate away.
++						fun predictedX(): Float =
++							(lastTargetX + lastTargetVelX *
++								(sinceLastMs.coerceIn(0, 500) / 1000f))
++								.coerceIn(lastTargetX - 0.06f, lastTargetX + 0.06f)
++						fun predictedY(): Float =
++							(lastTargetY + lastTargetVelY *
++								(sinceLastMs.coerceIn(0, 500) / 1000f))
++								.coerceIn(lastTargetY - 0.06f, lastTargetY + 0.06f)
++						val sticky = if(sinceLastMs <= 500)
+ 							detections.filter { inBox(it, 0.25f) }
+ 								.minByOrNull {
+-									hypot((it.chestX - lastTargetX).toDouble(),
+-										(it.chestY - lastTargetY).toDouble())
++									hypot((it.chestX - predictedX()).toDouble(),
++										(it.chestY - predictedY()).toDouble())
+ 								}?.takeIf {
+-									hypot((it.chestX - lastTargetX).toDouble(),
+-										(it.chestY - lastTargetY).toDouble()) <= 0.18
++									hypot((it.chestX - predictedX()).toDouble(),
++										(it.chestY - predictedY()).toDouble()) <= 0.10
+ 								}
+ 						else null
+ 						val target = sticky ?: detections.filter { inBox(it, 0.18f) }
+@@ -141,6 +159,26 @@
+ 						{
+ 							session.setAimTarget(target.chestX, target.chestY, target.confidence, seq)
+ 							lastTargetConfidence = target.confidence
++							// Track chest velocity for the sticky
++							// prediction above. Only continuous
++							// tracks count; a switch resets it.
++							val dtMs = nowMs - lastTargetAtMs
++							val jump = hypot((target.chestX - lastTargetX).toDouble(),
++								(target.chestY - lastTargetY).toDouble())
++							if(sticky != null && dtMs in 30..500 && jump <= 0.16)
++							{
++								val rawVelX = ((target.chestX - lastTargetX) *
++									1000f / dtMs).coerceIn(-0.65f, 0.65f)
++								val rawVelY = ((target.chestY - lastTargetY) *
++									1000f / dtMs).coerceIn(-0.65f, 0.65f)
++								lastTargetVelX += (rawVelX - lastTargetVelX) * 0.30f
++								lastTargetVelY += (rawVelY - lastTargetVelY) * 0.30f
++							}
++							else
++							{
++								lastTargetVelX = 0f
++								lastTargetVelY = 0f
++							}
+ 							lastTargetX = target.chestX
+ 							lastTargetY = target.chestY
+ 							lastTargetAtMs = nowMs
+@@ -157,9 +195,9 @@
+ 					else
+ 					{
+ 						// No people in this frame. The target is NOT
+-						// cleared here — the native core lets it go
+-						// stale on its own (250 ms) — but the HUD must
+-						// know the target is gone.
++						// cleared here — patch 16 native core fades
++						// pull 250..450 ms and keeps lock to 500 ms —
++						// but the HUD must know the target is gone.
+ 						if(android.os.SystemClock.uptimeMillis() - lastTargetAtMs > 500)
+ 							hasFreshTarget = false
+ 					}
+--- a/android/app/src/main/java/com/metallic/chiaki/lib/Chiaki.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/lib/Chiaki.kt
+@@ -420,11 +420,11 @@
+ 		ChiakiNative.sessionSetAimStrength(nativePtr, strength)
+ 	}
+ 
+-	// Patch 14 HUD diagnostics:
++	// Patch 14/16 HUD diagnostics:
+ 	// [enabled, strength, hasTarget, targetX, targetY, errorX, errorY,
+ 	//  l2State, pullX, pullY, targetAgeMs, locked, inAcquireBox,
+-	//  inReleaseBox]
+-	// Pull values are fractions of full stick (-1..1).
++	//  inReleaseBox, userX, userY, totalX, totalY]
++	// Pull/user/total values are fractions of full stick (-1..1).
+ 	fun getAimDiagnostics(): FloatArray =
+ 		ChiakiNative.sessionGetAimDiagnostics(nativePtr)
+ 
+--- a/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/session/StreamSession.kt
+@@ -205,11 +205,11 @@
+ 	}
+ 
+ 	fun getAimDiagnostics(): FloatArray =
+-		try { session?.getAimDiagnostics() ?: FloatArray(14) }
++		try { session?.getAimDiagnostics() ?: FloatArray(18) }
+ 		catch(t: Throwable)
+ 		{
+ 			Log.w("StreamSession", "getAimDiagnostics failed, HUD shows zeros: ${t.message}")
+-			FloatArray(14)
++			FloatArray(18)
+ 		}
+ 
+ 	fun setLoginPin(pin: String)
+--- a/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
++++ b/android/app/src/main/java/com/metallic/chiaki/stream/StreamActivity.kt
+@@ -428,6 +428,12 @@
+ 		val l2Pct = (diag(7) * 100f / 255f).toInt()
+ 		val pullXPct = (diag(8) * 100f).toInt()
+ 		val pullYPct = (diag(9) * 100f).toInt()
++		// Patch 16: final total output (user + AI). While locked
++		// this should stay near the desired total even if Ashton
++		// pulls the stick away; Pull alone can exceed 100% when
++		// cancelling a full away-push.
++		val outXPct = (diag(16) * 100f).toInt()
++		val outYPct = (diag(17) * 100f).toInt()
+ 		val boxLabel = when
+ 		{
+ 			diag(11) > 0.5f -> "IN BOX"
+@@ -450,7 +456,8 @@
+ 			// main thread as soon as framesSeen > 0, crashing the
+ 			// app on connect. The Str % was already escaped; L2's
+ 			// was not.
+-			"L2 $l2Pct%%  Pull %+d/%+d%%  Str $strengthPct%%".format(pullXPct, pullYPct)
++			"L2 $l2Pct%%  Pull %+d/%+d%%  Out %+d/%+d%%  Str $strengthPct%%"
++				.format(pullXPct, pullYPct, outXPct, outYPct)
+ 	}
+ 
+ 	private fun toggleHeadlessAim()
